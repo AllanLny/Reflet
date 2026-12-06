@@ -1,0 +1,18 @@
+[package]
+name = "reflet-cli"
+description = "Headless CLI for Reflet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+reflet-core = { path = "../reflet-core" }
+
+[[bin]]
+name = "reflet"
+path = "src/main.rs"

@@ -1,0 +1,13 @@
+[package]
+name = "reflet-media"
+description = "Media traits and platform backends for Reflet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

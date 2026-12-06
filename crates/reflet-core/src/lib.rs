@@ -1,0 +1,19 @@
+//! Reflet protocol core.
+//!
+//! Platform-independent pieces of the Remote Play client live here: the
+//! Takion transport, RUDP, control/stream state machines, crypto, feedback
+//! encoding and AV parsing. OS-specific media and UI code stays out of this
+//! crate.
+
+/// Crate version, useful in logs and diagnostics.
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn version_is_not_empty() {
+        assert!(!super::version().is_empty());
+    }
+}

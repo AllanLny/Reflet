@@ -1,0 +1,56 @@
+# Reflet
+
+Reflet mirrors a PlayStation 5 on your computer, locally. No cloud, no account
+on a third-party server: the console talks to your machine directly.
+
+The project is being rewritten in Rust with a Dioxus frontend for macOS,
+Windows and Linux. The previous native macOS client lives under
+[legacy/](legacy/) and remains the reference implementation until the Rust
+client reaches parity.
+
+## Layout
+
+| Path | Role |
+|---|---|
+| `crates/reflet-core` | Protocol, crypto and session state, OS independent |
+| `crates/reflet-media` | Video, audio and input traits plus platform backends |
+| `crates/reflet-stream-window` | Native winit + wgpu surface for low-latency video |
+| `crates/reflet-ui` | Dioxus app: onboarding, console home, settings, HUD |
+| `crates/reflet-cli` | Headless client for tests, debugging and power users |
+| `legacy/` | The previous C++ implementation, kept as the behavioural oracle |
+
+## Build
+
+The Rust toolchain is pinned in `rust-toolchain.toml` (stable).
+
+```sh
+cargo test --workspace
+cargo run -p reflet-cli
+cargo build --release --workspace
+```
+
+The reference C++ app still builds on macOS:
+
+```sh
+cmake -S legacy -B build-legacy -DCMAKE_BUILD_TYPE=Release
+cmake --build build-legacy -j 3
+./build-legacy/reflet_tests
+```
+
+## Releases
+
+Tagging `v*` triggers the release workflow: macOS, Windows and Linux artifacts
+are built, archived with SHA-256 checksums, and attached to a draft GitHub
+release. Every push and pull request runs formatting, clippy and tests on the
+three operating systems.
+
+## Legal
+
+Reflet is an independent interoperability project. It is not affiliated with,
+endorsed by, or sponsored by Sony Interactive Entertainment. PlayStation and
+DualSense are trademarks of Sony Interactive Entertainment.
+
+The protocol implementation is derived from reverse engineering and from the
+chiaki project, which is licensed under AGPL-3.0-only with the OpenSSL
+exception. Reflet is distributed under the same license; see
+[LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).

@@ -1,0 +1,9 @@
+build/
+build-legacy/
+target/
+.cache/
+.DS_Store
+compile_commands.json
+*.swp
+.idea/
+.vscode/
