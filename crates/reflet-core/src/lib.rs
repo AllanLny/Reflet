@@ -5,6 +5,9 @@
 //! encoding and AV parsing. OS-specific media and UI code stays out of this
 //! crate.
 
+pub mod crypto;
+pub mod gkcrypt;
+
 /// Crate version, useful in logs and diagnostics.
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")

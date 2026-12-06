@@ -11,3 +11,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+aes = "0.8"
+cipher = "0.4"
+hmac = "0.12"
+sha2 = "0.10"
