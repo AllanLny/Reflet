@@ -6,8 +6,12 @@
 //! crate.
 
 pub mod crypto;
+pub mod ecdh;
 pub mod feedback;
 pub mod gkcrypt;
+pub mod launch_spec;
+pub mod messages;
+pub mod protobuf;
 pub mod takion;
 
 /// Crate version, useful in logs and diagnostics.

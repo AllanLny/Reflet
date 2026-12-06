@@ -37,6 +37,14 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+/// Verifies an HMAC-SHA256 tag in constant time.
+pub fn hmac_sha256_verify(key: &[u8], data: &[u8], expected: &[u8]) -> bool {
+    let mut mac =
+        <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts keys of any length");
+    mac.update(data);
+    mac.verify_slice(expected).is_ok()
+}
+
 /// Encrypts one AES-128 block.
 pub fn aes_ecb_block(key: &Block, input: &Block) -> Block {
     let cipher = aes::Aes128::new_from_slice(key).expect("AES-128 key is 16 bytes");
