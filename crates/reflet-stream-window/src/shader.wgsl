@@ -1,7 +1,8 @@
-//! Fullscreen-triangle shader for video presentation.
+//! Fullscreen quad shader for video presentation.
 //!
 //! The vertex stage scales the quad by a per-frame aspect-fit factor so the
-//! video is letterboxed instead of stretched.
+//! video is letterboxed instead of stretched. UVs are explicit so scaling
+//! never samples outside the frame.
 
 struct Uniforms {
     scale: vec2<f32>,
@@ -19,15 +20,26 @@ struct VertexOutput {
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
-    var positions = array<vec2<f32>, 3>(
+    var positions = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
+        vec2<f32>(1.0, -1.0),
+        vec2<f32>(-1.0, 1.0),
+        vec2<f32>(-1.0, 1.0),
+        vec2<f32>(1.0, -1.0),
+        vec2<f32>(1.0, 1.0),
+    );
+    var uvs = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(1.0, 0.0),
     );
     let corner = positions[index];
     var out: VertexOutput;
     out.position = vec4<f32>(corner.x * uniforms.scale.x, corner.y * uniforms.scale.y, 0.0, 1.0);
-    out.uv = vec2<f32>((corner.x + 1.0) * 0.5, 1.0 - (corner.y + 1.0) * 0.5);
+    out.uv = uvs[index];
     return out;
 }
 

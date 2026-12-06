@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use crate::state::{match_preset, QualityPreset};
 use base64::Engine;
 use dioxus::prelude::*;
+use reflet_session::{StreamProcess, StreamStatus};
 
 const MAIN_CSS: &str = include_str!("../assets/main.css");
 const MARK_WHITE_BYTES: &[u8] = include_bytes!("../assets/mark.png");
@@ -66,12 +67,14 @@ pub fn App() -> Element {
     let mut volume = use_signal(|| 80_u8);
     let mut muted = use_signal(|| false);
     let mut note = use_signal(|| {
-        String::from("Preview shell: the Rust core is not connected to a console yet.")
+        String::from("Ready. Play starts the loopback media session in a native window.")
     });
+    let mut process = use_signal(|| None::<StreamProcess>);
     let current = quality();
     let preset = match_preset(&current);
     let preset_label = preset.map_or("Custom", QualityPreset::name);
     let theme = appearance().attr();
+    let streaming = process.read().is_some();
 
     rsx! {
         style { dangerous_inner_html: MAIN_CSS }
@@ -122,7 +125,10 @@ pub fn App() -> Element {
                             p { class: "eyebrow", "Your console" }
                             h1 { "PS5" }
                         }
-                        span { class: "pill", span { class: "console-dot" } "Ready" }
+                        span { class: "pill",
+                            span { class: "console-dot" }
+                            if streaming { "Streaming" } else { "Ready" }
+                        }
                     }
                     section { class: "card",
                         div { class: "card-header",
@@ -144,17 +150,40 @@ pub fn App() -> Element {
                         }
                         div { class: "hairline" }
                         p { class: "source",
-                            "Session controlled remotely through PSN. Quality: {preset_label}."
+                            "Quality: {preset_label}. Play runs the loopback media session; console networking comes next."
                         }
                     }
                     div { class: "actions",
                         button {
                             class: "primary",
-                            onclick: move |_| note.set(
-                                "Preview shell: play will start a real session once the Rust core lands."
-                                    .to_string(),
-                            ),
-                            "Play"
+                            onclick: move |_| {
+                                let running = {
+                                    let mut slot = process.write();
+                                    slot.as_mut()
+                                        .is_some_and(|stream| matches!(stream.poll(), StreamStatus::Streaming))
+                                };
+                                if running {
+                                    if let Some(mut stream) = process.write().take() {
+                                        stream.stop();
+                                    }
+                                    note.set("Session stopped.".to_string());
+                                } else {
+                                    let _ = process.write().take();
+                                    match StreamProcess::launch(volume(), muted()) {
+                                        Ok(stream) => {
+                                            process.set(Some(stream));
+                                            note.set(
+                                                "Loopback media session: HEVC and Opus decode into the native window. Close it or press Stop to end."
+                                                    .to_string(),
+                                            );
+                                        }
+                                        Err(error) => {
+                                            note.set(format!("Could not start the stream: {error}"));
+                                        }
+                                    }
+                                }
+                            },
+                            if streaming { "Stop" } else { "Play" }
                         }
                         button {
                             class: "secondary",
@@ -316,6 +345,6 @@ fn Onboarding(on_start: EventHandler<()>) -> Element {
                 }
             }
         }
-        p { class: "note", "Preview shell: pairing is implemented in the Rust core phase." }
+        p { class: "note", "Pairing and console discovery arrive with the PSN transport port." }
     }
 }

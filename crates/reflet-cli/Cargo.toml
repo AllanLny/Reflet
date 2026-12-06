@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 reflet-core = { path = "../reflet-core" }
+reflet-session = { path = "../reflet-session" }
 
 [[bin]]
 name = "reflet"

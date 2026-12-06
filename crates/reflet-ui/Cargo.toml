@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 dioxus = { version = "0.7", features = ["desktop"] }
 base64 = "0.22"
+reflet-session = { path = "../reflet-session" }
 
 [[bin]]
 name = "reflet-ui"

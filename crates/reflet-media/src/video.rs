@@ -38,6 +38,11 @@ pub trait VideoDecoder {
 
     /// Decodes one AV unit. Returns zero or more frames.
     fn decode(&mut self, unit: &[u8]) -> Result<Vec<VideoFrame>, DecodeError>;
+
+    /// Emits frames still buffered by the decoder at end of stream.
+    fn flush(&mut self) -> Result<Vec<VideoFrame>, DecodeError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Decoder used before a stream is negotiated.

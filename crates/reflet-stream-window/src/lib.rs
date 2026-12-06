@@ -377,7 +377,7 @@ impl StreamApp {
                 pass.set_pipeline(&gpu.pipeline);
                 pass.set_bind_group(0, &gpu.uniform_bind_group, &[]);
                 pass.set_bind_group(1, &frame_texture.bind_group, &[]);
-                pass.draw(0..3, 0..1);
+                pass.draw(0..6, 0..1);
             }
         }
         gpu.queue.submit([encoder.finish()]);

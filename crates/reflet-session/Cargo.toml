@@ -1,0 +1,16 @@
+[package]
+name = "reflet-session"
+description = "Session orchestration and media pipeline for Reflet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+reflet-core = { path = "../reflet-core" }
+reflet-media = { path = "../reflet-media" }
+reflet-stream-window = { path = "../reflet-stream-window" }
