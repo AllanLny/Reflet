@@ -34,12 +34,16 @@ The Rust migration is in progress, phase by phase:
   registration cipher, and the PSN stack.
 - **Phase 3 — media:** done. Controller input through gilrs, stereo output
   through cpal, pure-Rust Opus decoding, pure-Rust HEVC decoding with BT.709
-  conversion, and the native wgpu surface with aspect-fit letterboxing. Try the
-  real decode path with `cargo run -p reflet-cli -- stream`.
-- **Phase 4 — UI wiring:** in progress. The Dioxus app launches the stream
-  process, passes volume/mute, and reports streaming/stopped state; the
-  media session itself uses the real decoders. Remaining: the console network
-  session (transport/PSN), onboarding pairing, stream HUD and accessibility.
+  conversion, and the native wgpu surface with aspect-fit letterboxing. The
+  stream window shows a live HUD (video fps and resolution); press `H` to
+  toggle it. Try the real decode path with `cargo run -p reflet-cli -- stream`.
+- **Phase 4 — UI wiring:** done for the shell. Settings, consoles and the last
+  session persist in the platform data directory; the onboarding wizard saves a
+  console (the handshake completes with the console transport); Play launches
+  the stream process and reports streaming state; Settings exposes the audio
+  controls, diagnostics and the logs folder; keyboard focus rings, labels,
+  reduced-motion support and the narrow-window layout are in place. The real
+  console session still depends on the phase 2 transport and PSN stack.
 - **Phase 5 — cross-platform validation and cleanup:** pending.
 
 ## Build

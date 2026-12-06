@@ -3,6 +3,8 @@
 //! Keeping quality presets and their matching here makes the rules testable
 //! without a window.
 
+use serde::{Deserialize, Serialize};
+
 /// Stream quality presets, mirroring the console-side options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QualityPreset {
@@ -65,7 +67,7 @@ impl QualityPreset {
 }
 
 /// Stream settings negotiated at session start.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QualitySettings {
     /// Frame width in pixels.
     pub width: u32,

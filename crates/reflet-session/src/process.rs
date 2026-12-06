@@ -5,7 +5,8 @@
 //! same executable (`--stream`), which owns its own event loop, decoder and
 //! audio output.
 
-use std::process::{Child, Command};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 
 /// Observable state of the stream process.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +22,7 @@ pub enum StreamStatus {
 /// Owns the child process that hosts the native window.
 pub struct StreamProcess {
     child: Child,
+    log_path: Option<PathBuf>,
 }
 
 impl StreamProcess {
@@ -37,10 +39,27 @@ impl StreamProcess {
         } else {
             command.env_remove("REFLET_MUTED");
         }
+        let log = crate::logging::create_session_log(volume, muted).ok();
+        if let Some((_, file)) = &log {
+            if let Ok(stdout) = file.try_clone() {
+                command.stdout(Stdio::from(stdout));
+            }
+            if let Ok(stderr) = file.try_clone() {
+                command.stderr(Stdio::from(stderr));
+            }
+        }
         let child = command
             .spawn()
             .map_err(|error| format!("cannot start the stream process: {error}"))?;
-        Ok(Self { child })
+        Ok(Self {
+            child,
+            log_path: log.map(|(path, _)| path),
+        })
+    }
+
+    /// Log file receiving the stream process output.
+    pub fn log_path(&self) -> Option<&Path> {
+        self.log_path.as_deref()
     }
 
     /// Checks whether the stream is still running.
@@ -58,5 +77,11 @@ impl StreamProcess {
             let _ = self.child.kill();
         }
         let _ = self.child.wait();
+    }
+}
+
+impl Drop for StreamProcess {
+    fn drop(&mut self) {
+        self.stop();
     }
 }

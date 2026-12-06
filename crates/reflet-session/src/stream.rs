@@ -15,7 +15,7 @@ use reflet_media::audio::AudioOutput;
 use reflet_media::hevc::HevcDecoder;
 use reflet_media::opus::OpusDecoder;
 use reflet_media::video::{VideoConfig, VideoDecoder};
-use reflet_stream_window::{open_window, FrameSink};
+use reflet_stream_window::{open_window_with_label, FrameSink};
 
 const VIDEO: &[u8] = include_bytes!("../assets/loopback.h265");
 const AUDIO: &[u8] = include_bytes!("../assets/loopback_audio.opus");
@@ -37,7 +37,7 @@ pub fn run_loopback_stream() -> Result<(), String> {
         std::thread::spawn(move || playback(frames, audio, sink, stop))
     };
 
-    let result = open_window(sink);
+    let result = open_window_with_label(sink, "HEVC · loopback");
     stop.store(true, Ordering::Relaxed);
     worker
         .join()

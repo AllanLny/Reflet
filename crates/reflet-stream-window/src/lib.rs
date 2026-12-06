@@ -7,15 +7,21 @@
 //! and draws it as a letterboxed fullscreen quad.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use glyphon::{
+    Attrs, Buffer as TextBuffer, Cache, Color, Family, FontSystem, Metrics, Resolution, Shaping,
+    SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
+};
 use reflet_core::video_frame::VideoFrame;
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::Key;
 use winit::window::{Window, WindowId};
 
 const SHADER: &str = include_str!("shader.wgsl");
+const HUD_SHADER: &str = include_str!("hud.wgsl");
 const FRAME_BYTES_PER_ROW_ALIGNMENT: u32 = 256;
 
 /// Control surface used by the Dioxus app to drive the stream window.
@@ -71,6 +77,7 @@ struct Gpu {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
+    hud_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
@@ -78,19 +85,175 @@ struct Gpu {
     frame: Option<FrameTexture>,
 }
 
+/// Text overlay with live presentation statistics.
+struct Hud {
+    font_system: FontSystem,
+    swash_cache: SwashCache,
+    viewport: Viewport,
+    atlas: TextAtlas,
+    renderer: TextRenderer,
+    buffer: TextBuffer,
+    surface_width: u32,
+    surface_height: u32,
+    video_width: u32,
+    video_height: u32,
+    frames: u32,
+    last_update: Instant,
+    fps: f32,
+    label: String,
+    text: String,
+}
+
+impl Hud {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        label: String,
+    ) -> Self {
+        let mut font_system = FontSystem::new();
+        let swash_cache = SwashCache::new();
+        let cache = Cache::new(device);
+        let viewport = Viewport::new(device, &cache);
+        let mut atlas = TextAtlas::new(device, queue, &cache, format);
+        let renderer =
+            TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+        let mut buffer = TextBuffer::new(&mut font_system, Metrics::new(17.0, 24.0));
+        buffer.set_size(&mut font_system, Some(width as f32), Some(height as f32));
+        let mut hud = Self {
+            font_system,
+            swash_cache,
+            viewport,
+            atlas,
+            renderer,
+            buffer,
+            surface_width: width,
+            surface_height: height,
+            video_width: 0,
+            video_height: 0,
+            frames: 0,
+            last_update: Instant::now(),
+            fps: 0.0,
+            label,
+            text: String::new(),
+        };
+        hud.refresh_text();
+        hud
+    }
+
+    fn fit_surface(&mut self, width: u32, height: u32) {
+        if (self.surface_width, self.surface_height) != (width, height) {
+            self.surface_width = width;
+            self.surface_height = height;
+            self.buffer.set_size(
+                &mut self.font_system,
+                Some(width as f32),
+                Some(height as f32),
+            );
+        }
+    }
+
+    fn fit_video(&mut self, width: u32, height: u32) {
+        if (self.video_width, self.video_height) != (width, height) {
+            self.video_width = width;
+            self.video_height = height;
+            self.refresh_text();
+        }
+    }
+
+    fn tick(&mut self) {
+        self.frames += 1;
+        let elapsed = self.last_update.elapsed();
+        if elapsed >= Duration::from_millis(500) {
+            self.fps = self.frames as f32 / elapsed.as_secs_f32();
+            self.frames = 0;
+            self.last_update = Instant::now();
+            self.refresh_text();
+        }
+    }
+
+    fn refresh_text(&mut self) {
+        let next = if self.video_width == 0 {
+            String::from("waiting for video")
+        } else {
+            let base = format!(
+                "{:.0} fps · {}×{}",
+                self.fps, self.video_width, self.video_height
+            );
+            if self.label.is_empty() {
+                base
+            } else {
+                format!("{base} · {}", self.label)
+            }
+        };
+        if next != self.text {
+            self.text = next;
+            self.buffer.set_text(
+                &mut self.font_system,
+                &self.text,
+                Attrs::new().family(Family::Monospace),
+                Shaping::Advanced,
+            );
+        }
+    }
+
+    fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.viewport.update(
+            queue,
+            Resolution {
+                width: self.surface_width,
+                height: self.surface_height,
+            },
+        );
+        let area = TextArea {
+            buffer: &self.buffer,
+            left: 16.0,
+            top: 10.0,
+            scale: 1.0,
+            bounds: TextBounds {
+                left: 0,
+                top: 0,
+                right: self.surface_width as i32,
+                bottom: 64,
+            },
+            default_color: Color::rgb(255, 255, 255),
+            custom_glyphs: &[],
+        };
+        if let Err(error) = self.renderer.prepare(
+            device,
+            queue,
+            &mut self.font_system,
+            &mut self.atlas,
+            &self.viewport,
+            [area],
+            &mut self.swash_cache,
+        ) {
+            eprintln!("hud: {error}");
+        }
+    }
+}
+
 struct StreamApp {
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
     sink: FrameSink,
+    hud: Option<Hud>,
+    hud_visible: bool,
+    hud_label: String,
     error: Option<String>,
 }
 
 impl StreamApp {
-    fn new(sink: FrameSink) -> Self {
+    fn new(sink: FrameSink, hud_label: String) -> Self {
         Self {
             window: None,
             gpu: None,
             sink,
+            hud: None,
+            hud_visible: std::env::var("REFLET_HUD").map_or(true, |value| value != "0"),
+            hud_label,
             error: None,
         }
     }
@@ -222,13 +385,58 @@ impl StreamApp {
             cache: None,
         });
 
+        let hud_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("reflet-hud-shader"),
+            source: wgpu::ShaderSource::Wgsl(HUD_SHADER.into()),
+        });
+        let hud_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("reflet-hud-layout"),
+            bind_group_layouts: &[],
+            push_constant_ranges: &[],
+        });
+        let hud_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("reflet-hud-pipeline"),
+            layout: Some(&hud_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &hud_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &hud_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let hud = Hud::new(
+            &device,
+            &queue,
+            config.format,
+            config.width,
+            config.height,
+            self.hud_label.clone(),
+        );
+
         self.window = Some(window);
+        self.hud = Some(hud);
         self.gpu = Some(Gpu {
             surface,
             device,
             queue,
             config,
             pipeline,
+            hud_pipeline,
             uniform_buffer,
             uniform_bind_group,
             texture_layout,
@@ -321,6 +529,10 @@ impl StreamApp {
     fn render(&mut self) {
         if let Some(frame) = self.sink.take_latest() {
             self.upload(&frame);
+            if let Some(hud) = &mut self.hud {
+                hud.fit_video(frame.width, frame.height);
+                hud.tick();
+            }
             if let Some(gpu) = &self.gpu {
                 let surface_aspect = gpu.config.width as f32 / gpu.config.height as f32;
                 let video_aspect = frame.width as f32 / frame.height as f32;
@@ -347,6 +559,12 @@ impl StreamApp {
             }
             Err(_) => return,
         };
+        if let Some(hud) = &mut self.hud {
+            hud.fit_surface(gpu.config.width, gpu.config.height);
+            if self.hud_visible {
+                hud.prepare(&gpu.device, &gpu.queue);
+            }
+        }
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -379,6 +597,15 @@ impl StreamApp {
                 pass.set_bind_group(1, &frame_texture.bind_group, &[]);
                 pass.draw(0..6, 0..1);
             }
+            if self.hud_visible {
+                pass.set_pipeline(&gpu.hud_pipeline);
+                pass.draw(0..6, 0..1);
+                if let Some(hud) = &self.hud {
+                    if let Err(error) = hud.renderer.render(&hud.atlas, &hud.viewport, &mut pass) {
+                        eprintln!("hud render: {error}");
+                    }
+                }
+            }
         }
         gpu.queue.submit([encoder.finish()]);
         frame.present();
@@ -408,6 +635,15 @@ impl ApplicationHandler for StreamApp {
                     gpu.surface.configure(&gpu.device, &gpu.config);
                 }
             }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed && !event.repeat {
+                    if let Key::Character(character) = &event.logical_key {
+                        if character.as_str().eq_ignore_ascii_case("h") {
+                            self.hud_visible = !self.hud_visible;
+                        }
+                    }
+                }
+            }
             WindowEvent::RedrawRequested => self.render(),
             _ => {}
         }
@@ -422,8 +658,13 @@ impl ApplicationHandler for StreamApp {
 
 /// Opens the native stream window with a caller-provided frame sink.
 pub fn open_window(sink: FrameSink) -> Result<(), String> {
+    open_window_with_label(sink, "")
+}
+
+/// Opens the native stream window with a HUD label (codec, source).
+pub fn open_window_with_label(sink: FrameSink, label: &str) -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|error| format!("event loop failed: {error}"))?;
-    let mut app = StreamApp::new(sink);
+    let mut app = StreamApp::new(sink, label.to_string());
     event_loop
         .run_app(&mut app)
         .map_err(|error| format!("stream window failed: {error}"))?;
@@ -445,7 +686,7 @@ pub fn open_demo_window() -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(33));
         }
     });
-    open_window(sink)
+    open_window_with_label(sink, "test pattern")
 }
 
 fn test_pattern(width: u32, height: u32, tick: u32) -> VideoFrame {

@@ -1,11 +1,15 @@
 //! Dioxus components for the Reflet shell.
 
 use std::sync::LazyLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::state::{match_preset, QualityPreset};
 use base64::Engine;
+use dioxus::html::Key;
 use dioxus::prelude::*;
 use reflet_session::{StreamProcess, StreamStatus};
+
+use crate::settings::{relative_time, ConsoleEntry, LastSession, UiSettings};
+use crate::state::{match_preset, QualityPreset};
 
 const MAIN_CSS: &str = include_str!("../assets/main.css");
 const MARK_WHITE_BYTES: &[u8] = include_bytes!("../assets/mark.png");
@@ -29,6 +33,8 @@ enum Appearance {
 }
 
 impl Appearance {
+    const ALL: [Self; 3] = [Self::Light, Self::Auto, Self::Dark];
+
     fn attr(self) -> &'static str {
         match self {
             Self::Light => "light",
@@ -44,6 +50,14 @@ impl Appearance {
             Self::Dark => "Dark",
         }
     }
+
+    fn from_setting(value: &str) -> Self {
+        match value {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::Auto,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,32 +66,84 @@ enum Screen {
     Onboarding,
 }
 
-/// Root component: sidebar, console home and settings sheet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OnboardingSeed {
+    name: String,
+    host: String,
+}
+
+/// Root component: sidebar, console home, onboarding and settings sheet.
 #[component]
 pub fn App() -> Element {
-    let initial_appearance = match std::env::var("REFLET_UI_THEME").as_deref() {
-        Ok("light") => Appearance::Light,
-        Ok("dark") => Appearance::Dark,
-        _ => Appearance::Auto,
-    };
-    let mut appearance = use_signal(|| initial_appearance);
-    let mut screen = use_signal(|| Screen::Home);
+    let mut settings = use_signal(|| {
+        let mut settings = UiSettings::load();
+        if let Ok(theme) = std::env::var("REFLET_UI_THEME") {
+            if matches!(theme.as_str(), "light" | "auto" | "dark") {
+                settings.theme = theme;
+            }
+        }
+        settings
+    });
+    let mut screen = use_signal(|| {
+        if std::env::var("REFLET_UI_SCREEN").as_deref() == Ok("onboarding") {
+            Screen::Onboarding
+        } else {
+            Screen::Home
+        }
+    });
     let mut settings_open = use_signal(|| std::env::var("REFLET_UI_SETTINGS").is_ok());
-    let mut quality = use_signal(|| QualityPreset::Performance.settings());
-    let mut volume = use_signal(|| 80_u8);
-    let mut muted = use_signal(|| false);
+    let process = use_signal(|| None::<StreamProcess>);
     let mut note = use_signal(|| {
         String::from("Ready. Play starts the loopback media session in a native window.")
     });
-    let mut process = use_signal(|| None::<StreamProcess>);
-    let current = quality();
+    let mut onboarding_seed = use_signal(OnboardingSeed::default);
+
+    use_effect(move || {
+        let snapshot = settings.read().clone();
+        if let Err(error) = snapshot.save() {
+            eprintln!("settings: {error}");
+        }
+    });
+
+    use_effect(move || {
+        if std::env::var("REFLET_UI_AUTOPLAY").is_ok() && process.read().is_none() {
+            start_stream(process, settings, note);
+        }
+    });
+
+    let snapshot = settings.read().clone();
+    let current = snapshot.quality;
     let preset = match_preset(&current);
     let preset_label = preset.map_or("Custom", QualityPreset::name);
-    let theme = appearance().attr();
+    let appearance = Appearance::from_setting(&snapshot.theme);
+    let theme = appearance.attr();
     let streaming = process.read().is_some();
+    let selected_console = snapshot.consoles.get(snapshot.selected).cloned();
+    let console_name = selected_console
+        .as_ref()
+        .map(|console| console.name.clone())
+        .unwrap_or_else(|| "No console".to_string());
+    let logs_display =
+        reflet_session::paths::logs_dir().map(|directory| directory.display().to_string());
+    let logs_open = reflet_session::paths::logs_dir();
+    let current_log = process
+        .read()
+        .as_ref()
+        .and_then(|stream| stream.log_path().map(|path| path.display().to_string()));
+    let last_session = snapshot.last_session.as_ref().map(|last| {
+        let host = if last.host.is_empty() {
+            "Loopback".to_string()
+        } else {
+            last.host.clone()
+        };
+        format!("{host} · {}", relative_time(now_epoch(), last.at_epoch))
+    });
+    let repair_console_main = selected_console.clone();
+    let repair_console_sheet = selected_console.clone();
 
     rsx! {
         style { dangerous_inner_html: MAIN_CSS }
+        a { class: "skip-link", href: "#main", "Skip to content" }
         div { class: "app", "data-theme": theme,
             aside { class: "sidebar",
                 div { class: "brand",
@@ -86,57 +152,79 @@ pub fn App() -> Element {
                     span { class: "brand-name", "Reflet" }
                 }
                 p { class: "section-label", "Consoles" }
-                button {
-                    class: "console-row selected",
-                    onclick: move |_| screen.set(Screen::Home),
-                    span { class: "console-dot" }
-                    span { class: "console-copy",
-                        span { class: "console-name", "PS5" }
-                        span { class: "console-meta", "192.168.1.20 · Paired" }
+                for (index, console) in snapshot.consoles.iter().enumerate() {
+                    button {
+                        key: "{index}",
+                        class: if index == snapshot.selected { "console-row selected" } else { "console-row" },
+                        aria_current: if index == snapshot.selected { "true" } else { "false" },
+                        onclick: move |_| settings.write().selected = index,
+                        span { class: if console.paired { "console-dot" } else { "console-dot pending" } }
+                        span { class: "console-copy",
+                            span { class: "console-name", "{console.name}" }
+                            span { class: "console-meta", "{console_meta(console)}" }
+                        }
                     }
+                }
+                if snapshot.consoles.is_empty() {
+                    p { class: "console-meta empty-row", "No console configured" }
                 }
                 button {
                     class: "add-console",
-                    onclick: move |_| screen.set(Screen::Onboarding),
+                    onclick: move |_| {
+                        onboarding_seed.set(OnboardingSeed::default());
+                        screen.set(Screen::Onboarding);
+                    },
                     "+ Add a console"
                 }
                 div { class: "sidebar-footer",
                     p { class: "section-label", "Appearance" }
                     div { class: "segmented",
-                        for candidate in [Appearance::Light, Appearance::Auto, Appearance::Dark] {
+                        for candidate in Appearance::ALL {
                             button {
                                 key: "{candidate.label()}",
-                                class: if appearance() == candidate {
+                                class: if appearance == candidate {
                                     "segment selected"
                                 } else {
                                     "segment"
                                 },
-                                onclick: move |_| appearance.set(candidate),
+                                aria_pressed: if appearance == candidate { "true" } else { "false" },
+                                onclick: move |_| settings.write().theme = candidate.attr().to_string(),
                                 "{candidate.label()}"
                             }
                         }
                     }
                 }
             }
-            main { class: "main",
+            main { class: "main", id: "main",
                 if screen() == Screen::Home {
                     header { class: "top-bar",
                         div {
                             p { class: "eyebrow", "Your console" }
-                            h1 { "PS5" }
+                            h1 { "{console_name}" }
                         }
                         span { class: "pill",
-                            span { class: "console-dot" }
+                            span { class: if streaming { "console-dot" } else { "console-dot pending" } }
                             if streaming { "Streaming" } else { "Ready" }
                         }
                     }
                     section { class: "card",
                         div { class: "card-header",
                             div {
-                                h2 { "PlayStation 5" }
-                                p { class: "card-subtitle", "192.168.1.20 · local network" }
+                                h2 { "{console_name}" }
+                                p { class: "card-subtitle",
+                                    if let Some(console) = &selected_console {
+                                        "{console.host}"
+                                    } else {
+                                        "Add a console to prepare pairing."
+                                    }
+                                }
                             }
-                            span { class: "badge", "Paired" }
+                            if let Some(console) = &selected_console {
+                                span {
+                                    class: if console.paired { "badge" } else { "badge pending" },
+                                    if console.paired { "Paired" } else { "Pairing pending" }
+                                }
+                            }
                         }
                         div { class: "hairline" }
                         div { class: "meta-grid",
@@ -152,37 +240,24 @@ pub fn App() -> Element {
                         p { class: "source",
                             "Quality: {preset_label}. Play runs the loopback media session; console networking comes next."
                         }
+                        if selected_console.is_none() {
+                            div { class: "empty-state",
+                                p { class: "card-subtitle", "No console saved yet. Add its address to prepare pairing." }
+                                button {
+                                    class: "secondary",
+                                    onclick: move |_| {
+                                        onboarding_seed.set(OnboardingSeed::default());
+                                        screen.set(Screen::Onboarding);
+                                    },
+                                    "Set up a console"
+                                }
+                            }
+                        }
                     }
                     div { class: "actions",
                         button {
                             class: "primary",
-                            onclick: move |_| {
-                                let running = {
-                                    let mut slot = process.write();
-                                    slot.as_mut()
-                                        .is_some_and(|stream| matches!(stream.poll(), StreamStatus::Streaming))
-                                };
-                                if running {
-                                    if let Some(mut stream) = process.write().take() {
-                                        stream.stop();
-                                    }
-                                    note.set("Session stopped.".to_string());
-                                } else {
-                                    let _ = process.write().take();
-                                    match StreamProcess::launch(volume(), muted()) {
-                                        Ok(stream) => {
-                                            process.set(Some(stream));
-                                            note.set(
-                                                "Loopback media session: HEVC and Opus decode into the native window. Close it or press Stop to end."
-                                                    .to_string(),
-                                            );
-                                        }
-                                        Err(error) => {
-                                            note.set(format!("Could not start the stream: {error}"));
-                                        }
-                                    }
-                                }
-                            },
+                            onclick: move |_| toggle_stream(process, settings, note),
                             if streaming { "Stop" } else { "Play" }
                         }
                         button {
@@ -190,17 +265,54 @@ pub fn App() -> Element {
                             onclick: move |_| settings_open.set(true),
                             "Settings"
                         }
-                        button { class: "secondary", disabled: true, "Re-pair" }
                         button {
                             class: "secondary",
-                            onclick: move |_| screen.set(Screen::Onboarding),
+                            disabled: selected_console.is_none(),
+                            onclick: move |_| {
+                                let seed = repair_console_main
+                                    .as_ref()
+                                    .map(|console| OnboardingSeed {
+                                        name: console.name.clone(),
+                                        host: console.host.clone(),
+                                    })
+                                    .unwrap_or_default();
+                                onboarding_seed.set(seed);
+                                screen.set(Screen::Onboarding);
+                            },
+                            "Re-pair"
+                        }
+                        button {
+                            class: "secondary",
+                            onclick: move |_| {
+                                onboarding_seed.set(OnboardingSeed::default());
+                                screen.set(Screen::Onboarding);
+                            },
                             "New PS5"
                         }
                     }
-                    p { class: "note", "{note}" }
+                    p { class: "note", aria_live: "polite", "{note}" }
+                    if let Some(last) = &last_session {
+                        div { class: "last-session",
+                            p { class: "note", "Last session · {last}" }
+                            button {
+                                class: "secondary",
+                                onclick: move |_| start_stream(process, settings, note),
+                                "Reconnect"
+                            }
+                        }
+                    }
                 } else {
                     Onboarding {
-                        on_start: move |_| screen.set(Screen::Home)
+                        seed: onboarding_seed(),
+                        on_save: move |entry: ConsoleEntry| {
+                            settings.write().upsert_console(entry);
+                            note.set(
+                                "Console saved. Pairing completes with the console transport."
+                                    .to_string(),
+                            );
+                            screen.set(Screen::Home);
+                        },
+                        on_cancel: move |_| screen.set(Screen::Home),
                     }
                 }
             }
@@ -210,11 +322,21 @@ pub fn App() -> Element {
                     onclick: move |_| settings_open.set(false),
                     section {
                         class: "sheet",
+                        role: "dialog",
+                        aria_modal: "true",
+                        aria_labelledby: "settings-title",
+                        tabindex: "-1",
+                        autofocus: true,
+                        onkeydown: move |event: KeyboardEvent| {
+                            if event.key() == Key::Escape {
+                                settings_open.set(false);
+                            }
+                        },
                         onclick: move |event| event.stop_propagation(),
                         header { class: "sheet-header",
                             div {
                                 p { class: "eyebrow", "Stream settings" }
-                                h2 { "Stream quality" }
+                                h2 { id: "settings-title", "Stream quality" }
                             }
                             button {
                                 class: "ghost",
@@ -235,7 +357,7 @@ pub fn App() -> Element {
                                     } else {
                                         "preset"
                                     },
-                                    onclick: move |_| quality.set(candidate.settings()),
+                                    onclick: move |_| settings.write().quality = candidate.settings(),
                                     span { class: "preset-name", "{candidate.name()}" }
                                     span { class: "preset-summary", "{candidate.summary()}" }
                                 }
@@ -249,9 +371,10 @@ pub fn App() -> Element {
                                 max: "50000",
                                 step: "1000",
                                 value: "{current.bitrate_kbps}",
+                                aria_label: "Maximum video bitrate",
                                 oninput: move |event| {
                                     if let Ok(value) = event.value().parse::<u32>() {
-                                        quality.write().bitrate_kbps = value;
+                                        settings.write().quality.bitrate_kbps = value;
                                     }
                                 },
                             }
@@ -264,9 +387,12 @@ pub fn App() -> Element {
                             }
                             button {
                                 class: if current.hdr { "switch on" } else { "switch" },
+                                role: "switch",
+                                aria_checked: if current.hdr { "true" } else { "false" },
+                                aria_label: "HDR",
                                 onclick: move |_| {
-                                    let mut next = quality.write();
-                                    next.hdr = !next.hdr;
+                                    let mut next = settings.write();
+                                    next.quality.hdr = !next.quality.hdr;
                                 },
                                 span { class: "switch-knob" }
                             }
@@ -279,21 +405,90 @@ pub fn App() -> Element {
                                 min: "0",
                                 max: "100",
                                 step: "1",
-                                value: "{volume}",
+                                value: "{snapshot.volume}",
+                                aria_label: "Volume",
                                 oninput: move |event| {
                                     if let Ok(value) = event.value().parse::<u8>() {
-                                        volume.set(value);
+                                        settings.write().volume = value;
                                     }
                                 },
                             }
-                            span { class: "slider-value", "{volume}%" }
+                            span { class: "slider-value", "{snapshot.volume}%" }
                         }
                         div { class: "toggle-row",
                             p { class: "toggle-title", "Mute" }
                             button {
-                                class: if muted() { "switch on" } else { "switch" },
-                                onclick: move |_| muted.set(!muted()),
+                                class: if snapshot.muted { "switch on" } else { "switch" },
+                                role: "switch",
+                                aria_checked: if snapshot.muted { "true" } else { "false" },
+                                aria_label: "Mute audio",
+                                onclick: move |_| {
+                                    let mut next = settings.write();
+                                    next.muted = !next.muted;
+                                },
                                 span { class: "switch-knob" }
+                            }
+                        }
+                        div { class: "hairline" }
+                        p { class: "field-label", "Console" }
+                        if let Some(console) = &selected_console {
+                            div { class: "row-between",
+                                div {
+                                    p { class: "toggle-title", "{console.name}" }
+                                    p { class: "toggle-subtitle", "{console.host}" }
+                                }
+                                button {
+                                    class: "secondary",
+                                    onclick: move |_| {
+                                        let seed = repair_console_sheet
+                                            .as_ref()
+                                            .map(|console| OnboardingSeed {
+                                                name: console.name.clone(),
+                                                host: console.host.clone(),
+                                            })
+                                            .unwrap_or_default();
+                                        onboarding_seed.set(seed);
+                                        settings_open.set(false);
+                                        screen.set(Screen::Onboarding);
+                                    },
+                                    "Re-pair"
+                                }
+                            }
+                        } else {
+                            p { class: "sheet-note", "No console saved yet." }
+                        }
+                        div { class: "hairline" }
+                        p { class: "field-label", "Diagnostics" }
+                        p { class: "sheet-note",
+                            "Session logs capture decoder, GPU and audio errors for the current run."
+                        }
+                        if let Some(path) = &logs_display {
+                            p { class: "logs-path", "{path}" }
+                        }
+                        if let Some(log) = &current_log {
+                            p { class: "sheet-note", "Current session log: {log}" }
+                        }
+                        div { class: "actions",
+                            if let Some(directory) = logs_open {
+                                button {
+                                    class: "secondary",
+                                    onclick: move |_| {
+                                        if let Err(error) =
+                                            reflet_session::paths::open_folder(&directory)
+                                        {
+                                            eprintln!("logs: {error}");
+                                        }
+                                    },
+                                    "Open logs folder"
+                                }
+                            }
+                            button {
+                                class: "ghost",
+                                onclick: move |_| {
+                                    settings.write().reset_preferences();
+                                    note.set("Preferences reset.".to_string());
+                                },
+                                "Reset preferences"
                             }
                         }
                     }
@@ -314,7 +509,31 @@ fn Meta(label: String, value: String) -> Element {
 }
 
 #[component]
-fn Onboarding(on_start: EventHandler<()>) -> Element {
+fn Onboarding(
+    seed: OnboardingSeed,
+    on_save: EventHandler<ConsoleEntry>,
+    on_cancel: EventHandler<()>,
+) -> Element {
+    let mut step = use_signal(|| {
+        std::env::var("REFLET_UI_STEP")
+            .ok()
+            .and_then(|value| value.parse::<u8>().ok())
+            .unwrap_or(0)
+            .min(2)
+    });
+    let mut name = use_signal(|| {
+        if seed.name.trim().is_empty() {
+            "PlayStation 5".to_string()
+        } else {
+            seed.name.clone()
+        }
+    });
+    let mut host = use_signal(|| seed.host.clone());
+    let mut pin = use_signal(String::new);
+    let mut error = use_signal(String::new);
+    let current_step = step();
+    let steps = ["Console", "PIN", "Review"];
+
     rsx! {
         header { class: "top-bar",
             div {
@@ -327,24 +546,233 @@ fn Onboarding(on_start: EventHandler<()>) -> Element {
             p { class: "card-subtitle",
                 "Reflet streams over your local network. Pair your console once, then play from this Mac, PC or Linux machine."
             }
-            ol { class: "steps",
-                li { "Sign in to PSN to discover your console." }
-                li { "Pair with the Remote Play PIN shown on the PS5." }
-                li { "Choose a quality preset and play." }
+            ol { class: "wizard-steps",
+                for (index, label) in steps.iter().enumerate() {
+                    li {
+                        key: "{index}",
+                        class: if current_step == index as u8 {
+                            "active"
+                        } else if current_step > index as u8 {
+                            "done"
+                        } else {
+                            ""
+                        },
+                        span { class: "step-index", "{index + 1}" }
+                        "{label}"
+                    }
+                }
+            }
+            if current_step == 0 {
+                div { class: "field",
+                    label { class: "field-label", r#for: "console-host", "Console address" }
+                    input {
+                        id: "console-host",
+                        r#type: "text",
+                        placeholder: "192.168.1.20",
+                        value: "{host}",
+                        autofocus: true,
+                        aria_label: "Console address",
+                        oninput: move |event| host.set(event.value()),
+                    }
+                    p { class: "toggle-subtitle", "The local IP shown in the PS5 network settings." }
+                }
+                div { class: "field",
+                    label { class: "field-label", r#for: "console-name", "Console name" }
+                    input {
+                        id: "console-name",
+                        r#type: "text",
+                        value: "{name}",
+                        aria_label: "Console name",
+                        oninput: move |event| name.set(event.value()),
+                    }
+                }
+            } else if current_step == 1 {
+                div { class: "field",
+                    label { class: "field-label", r#for: "console-pin", "Pairing PIN" }
+                    input {
+                        id: "console-pin",
+                        r#type: "text",
+                        inputmode: "numeric",
+                        autocomplete: "off",
+                        placeholder: "12345678",
+                        value: "{pin}",
+                        autofocus: true,
+                        aria_label: "Eight-digit pairing PIN",
+                        oninput: move |event| {
+                            let digits: String = event
+                                .value()
+                                .chars()
+                                .filter(|character| character.is_ascii_digit())
+                                .take(8)
+                                .collect();
+                            pin.set(digits);
+                        },
+                    }
+                    p { class: "toggle-subtitle",
+                        "The 8-digit code shown on the PS5. The console transport is not wired yet, so no pairing request is sent and the PIN is never stored."
+                    }
+                }
+            } else {
+                div { class: "review",
+                    div {
+                        p { class: "field-label", "Console" }
+                        p { class: "toggle-title", "{name}" }
+                        p { class: "toggle-subtitle", "{host}" }
+                    }
+                    p { class: "sheet-note",
+                        "Pairing pending: the console transport completes the handshake in the next protocol step. The PIN was used only for this screen."
+                    }
+                }
+            }
+            if !error().is_empty() {
+                p { class: "error-text", role: "alert", "{error}" }
             }
             div { class: "actions",
-                button {
-                    class: "primary",
-                    onclick: move |_| on_start.call(()),
-                    "Continue"
+                if current_step == 0 {
+                    button {
+                        class: "primary",
+                        onclick: move |_| {
+                            let value = host().trim().to_string();
+                            if value.is_empty() || value.chars().any(char::is_whitespace) {
+                                error.set("Enter the console address without spaces.".to_string());
+                            } else {
+                                error.set(String::new());
+                                step.set(1);
+                            }
+                        },
+                        "Continue"
+                    }
+                } else if current_step == 1 {
+                    button {
+                        class: "secondary",
+                        onclick: move |_| {
+                            error.set(String::new());
+                            step.set(0);
+                        },
+                        "Back"
+                    }
+                    button {
+                        class: "primary",
+                        onclick: move |_| {
+                            if pin().len() == 8 {
+                                error.set(String::new());
+                                step.set(2);
+                            } else {
+                                error.set(
+                                    "Enter the 8-digit PIN shown on the console.".to_string(),
+                                );
+                            }
+                        },
+                        "Continue"
+                    }
+                } else {
+                    button {
+                        class: "secondary",
+                        onclick: move |_| {
+                            error.set(String::new());
+                            step.set(1);
+                        },
+                        "Back"
+                    }
+                    button {
+                        class: "primary",
+                        onclick: move |_| {
+                            let entry_name = if name().trim().is_empty() {
+                                "PlayStation 5".to_string()
+                            } else {
+                                name().trim().to_string()
+                            };
+                            on_save.call(ConsoleEntry {
+                                name: entry_name,
+                                host: host().trim().to_string(),
+                                paired: false,
+                            });
+                        },
+                        "Save console"
+                    }
                 }
                 button {
-                    class: "secondary",
-                    onclick: move |_| on_start.call(()),
-                    "Skip for now"
+                    class: "ghost",
+                    onclick: move |_| on_cancel.call(()),
+                    "Cancel"
                 }
             }
         }
-        p { class: "note", "Pairing and console discovery arrive with the PSN transport port." }
+        p { class: "note",
+            "Console networking is the next transport step; the loopback media session is already available."
+        }
+    }
+}
+
+fn console_meta(console: &ConsoleEntry) -> String {
+    format!(
+        "{} · {}",
+        console.host,
+        if console.paired {
+            "Paired"
+        } else {
+            "Pairing pending"
+        }
+    )
+}
+
+fn now_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn start_stream(
+    mut process: Signal<Option<StreamProcess>>,
+    mut settings: Signal<UiSettings>,
+    mut note: Signal<String>,
+) {
+    if let Some(mut existing) = process.write().take() {
+        existing.stop();
+    }
+    let snapshot = settings.read().clone();
+    match StreamProcess::launch(snapshot.volume, snapshot.muted) {
+        Ok(stream) => {
+            let host = snapshot
+                .consoles
+                .get(snapshot.selected)
+                .map(|console| console.host.clone())
+                .unwrap_or_default();
+            settings.write().last_session = Some(LastSession {
+                host,
+                at_epoch: now_epoch(),
+            });
+            process.set(Some(stream));
+            note.set(
+                "Loopback media session: HEVC and Opus decode into the native window. Close it or press Stop to end."
+                    .to_string(),
+            );
+        }
+        Err(error) => note.set(format!("Could not start the stream: {error}")),
+    }
+}
+
+fn stop_stream(mut process: Signal<Option<StreamProcess>>, mut note: Signal<String>) {
+    if let Some(mut stream) = process.write().take() {
+        stream.stop();
+    }
+    note.set("Session stopped.".to_string());
+}
+
+fn toggle_stream(
+    mut process: Signal<Option<StreamProcess>>,
+    settings: Signal<UiSettings>,
+    note: Signal<String>,
+) {
+    let running = {
+        let mut slot = process.write();
+        slot.as_mut()
+            .is_some_and(|stream| matches!(stream.poll(), StreamStatus::Streaming))
+    };
+    if running {
+        stop_stream(process, note);
+    } else {
+        start_stream(process, settings, note);
     }
 }

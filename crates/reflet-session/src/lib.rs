@@ -5,6 +5,8 @@
 //! the native surface and audio output. Until the console transport lands, the
 //! media source is a bundled loopback stream that exercises the real decoders.
 
+pub mod logging;
+pub mod paths;
 pub mod process;
 pub mod stream;
 
