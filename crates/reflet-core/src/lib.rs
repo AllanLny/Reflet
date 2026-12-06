@@ -8,6 +8,7 @@
 pub mod crypto;
 pub mod feedback;
 pub mod gkcrypt;
+pub mod takion;
 
 /// Crate version, useful in logs and diagnostics.
 pub fn version() -> &'static str {
