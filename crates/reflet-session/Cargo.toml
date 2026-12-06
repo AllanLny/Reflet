@@ -13,6 +13,9 @@ workspace = true
 [dependencies]
 reflet-core = { path = "../reflet-core" }
 reflet-media = { path = "../reflet-media" }
+reflet-psn = { path = "../reflet-psn" }
 reflet-stream-window = { path = "../reflet-stream-window" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 getrandom = "0.3"
 socket2 = "0.5"

@@ -41,6 +41,21 @@ pub fn logs_dir() -> Option<PathBuf> {
     data_dir().map(|directory| directory.join("logs"))
 }
 
+/// Opens a URL in the platform browser.
+pub fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut command = Command::new("explorer");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = Command::new("xdg-open");
+    command
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("cannot open {url}: {error}"))
+}
+
 /// Opens a directory in the platform file manager.
 pub fn open_folder(path: &std::path::Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]

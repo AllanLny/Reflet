@@ -133,6 +133,59 @@ pub fn parse_console_config(text: &str) -> Result<ConsoleConfig, String> {
     Ok(config)
 }
 
+/// Existing legacy configuration file, when present.
+pub fn legacy_config_path() -> Option<std::path::PathBuf> {
+    config_paths().into_iter().find(|path| path.exists())
+}
+
+/// Reads one key from the legacy configuration.
+pub fn legacy_config_value(key: &str) -> Option<String> {
+    let text = fs::read_to_string(legacy_config_path()?).ok()?;
+    for line in text.lines() {
+        if let Some((name, value)) = line.split_once('=') {
+            if name.trim() == key {
+                return Some(value.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Updates one key in the legacy configuration, keeping a `.bak` copy and 0600.
+pub fn update_legacy_config_value(key: &str, value: &str) -> Result<(), String> {
+    let path = legacy_config_path().ok_or_else(|| "no legacy configuration".to_string())?;
+    let text = fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let backup = path.with_extension("conf.bak");
+    fs::copy(&path, &backup)
+        .map_err(|error| format!("cannot back up {}: {error}", path.display()))?;
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let prefix = format!("{key}=");
+    let mut found = false;
+    for line in &mut lines {
+        if line.starts_with(&prefix) {
+            *line = format!("{key}={value}");
+            found = true;
+        }
+    }
+    if !found {
+        lines.push(format!("{key}={value}"));
+    }
+    let mut updated = lines.join("\n");
+    updated.push('\n');
+    let temporary = path.with_extension("conf.tmp");
+    fs::write(&temporary, updated)
+        .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&temporary, &path)
+        .map_err(|error| format!("cannot replace {}: {error}", path.display()))?;
+    Ok(())
+}
+
 fn config_paths() -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
     if let Some(path) = std::env::var_os("REFLET_CONSOLE_CONFIG") {

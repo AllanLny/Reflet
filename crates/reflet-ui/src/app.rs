@@ -64,6 +64,7 @@ impl Appearance {
 enum Screen {
     Home,
     Onboarding,
+    Psn,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -84,12 +85,10 @@ pub fn App() -> Element {
         }
         settings
     });
-    let mut screen = use_signal(|| {
-        if std::env::var("REFLET_UI_SCREEN").as_deref() == Ok("onboarding") {
-            Screen::Onboarding
-        } else {
-            Screen::Home
-        }
+    let mut screen = use_signal(|| match std::env::var("REFLET_UI_SCREEN").as_deref() {
+        Ok("onboarding") => Screen::Onboarding,
+        Ok("psn") => Screen::Psn,
+        _ => Screen::Home,
     });
     let mut settings_open = use_signal(|| std::env::var("REFLET_UI_SETTINGS").is_ok());
     let mut process = use_signal(|| None::<StreamProcess>);
@@ -197,6 +196,11 @@ pub fn App() -> Element {
                         screen.set(Screen::Onboarding);
                     },
                     "+ Add a console"
+                }
+                button {
+                    class: "add-console",
+                    onclick: move |_| screen.set(Screen::Psn),
+                    "PSN account"
                 }
                 div { class: "sidebar-footer",
                     p { class: "section-label", "Appearance" }
@@ -323,7 +327,7 @@ pub fn App() -> Element {
                             }
                         }
                     }
-                } else {
+                } else if screen() == Screen::Onboarding {
                     Onboarding {
                         seed: onboarding_seed(),
                         on_save: move |entry: ConsoleEntry| {
@@ -336,6 +340,8 @@ pub fn App() -> Element {
                         },
                         on_cancel: move |_| screen.set(Screen::Home),
                     }
+                } else {
+                    PsnPage { on_back: move |_| screen.set(Screen::Home) }
                 }
             }
             if settings_open() {
@@ -724,6 +730,199 @@ fn Onboarding(
             "Console networking is the next transport step; the loopback media session is already available."
         }
     }
+}
+
+#[component]
+fn PsnPage(on_back: EventHandler<()>) -> Element {
+    let mut status = use_signal(reflet_session::psn::status);
+    let mut summary = use_signal(|| None::<reflet_session::psn::PsnSummary>);
+    let mut code = use_signal(String::new);
+    let mut note = use_signal(|| {
+        String::from(
+            "Sign in to PSN to list your consoles. The refresh token is stored locally, never in the app code.",
+        )
+    });
+    let mut busy = use_signal(|| false);
+    let current = status();
+    let connected = current.connected;
+    let account = current.account_id.clone();
+    let consoles = summary().map(|value| value.consoles).unwrap_or_default();
+    let signed_in = !account.is_empty();
+
+    use_effect(move || {
+        if std::env::var("REFLET_UI_PSN_REFRESH").is_ok() && summary.read().is_none() && !busy() {
+            refresh_psn_session(status, summary, note, busy);
+        }
+    });
+
+    rsx! {
+        header { class: "top-bar",
+            div {
+                p { class: "eyebrow", "Account" }
+                h1 { "PlayStation Network" }
+            }
+            span { class: "pill",
+                span { class: if connected { "console-dot" } else { "console-dot pending" } }
+                if connected { "Connected" } else { "Not connected" }
+            }
+        }
+        section { class: "card",
+            div { class: "card-header",
+                div {
+                    h2 { "PSN account" }
+                    p { class: "card-subtitle",
+                        if signed_in {
+                            "Signed in as {account}."
+                        } else {
+                            "Connect your PSN account to discover your console."
+                        }
+                    }
+                }
+                if connected {
+                    span { class: "badge", "Session saved" }
+                }
+            }
+            div { class: "hairline" }
+            div { class: "actions",
+                button {
+                    class: "primary",
+                    disabled: busy(),
+                    onclick: move |_| refresh_psn_session(status, summary, note, busy),
+                    if busy() { "Working…" } else { "Refresh consoles" }
+                }
+                button {
+                    class: "secondary",
+                    disabled: busy(),
+                    onclick: move |_| {
+                        match reflet_session::psn::open_authorize_url() {
+                            Ok(()) => note.set(
+                                "PSN sign-in opened in your browser. Sign in, then copy the full redirect URL (it contains code=…) below."
+                                    .to_string(),
+                            ),
+                            Err(error) => note.set(error),
+                        }
+                    },
+                    "Open PSN sign-in"
+                }
+                button {
+                    class: "secondary",
+                    disabled: busy(),
+                    onclick: move |_| match reflet_session::psn::clear() {
+                        Ok(()) => {
+                            summary.set(None);
+                            status.set(reflet_session::psn::status());
+                            note.set("PSN session removed from this computer.".to_string());
+                        }
+                        Err(error) => note.set(error),
+                    },
+                    "Sign out"
+                }
+                button {
+                    class: "ghost",
+                    onclick: move |_| on_back.call(()),
+                    "Back"
+                }
+            }
+            div { class: "field",
+                label { class: "field-label", r#for: "psn-code", "Redirect URL or authorization code" }
+                input {
+                    id: "psn-code",
+                    r#type: "text",
+                    placeholder: "https://remoteplay.dl.playstation.net/remoteplay/redirect?code=…",
+                    value: "{code}",
+                    aria_label: "PSN authorization code",
+                    oninput: move |event| code.set(event.value()),
+                }
+                p { class: "toggle-subtitle",
+                    "After signing in, paste the redirect URL (or just the code) here. The app exchanges it and stores only the refresh token locally."
+                }
+            }
+            div { class: "actions",
+                button {
+                    class: "primary",
+                    disabled: busy() || code().trim().is_empty(),
+                    onclick: move |_| {
+                        if busy() {
+                            return;
+                        }
+                        let value = code();
+                        busy.set(true);
+                        note.set("Exchanging PSN authorization code…".to_string());
+                        let mut status = status;
+                        let mut summary = summary;
+                        let mut note = note;
+                        let mut busy = busy;
+                        spawn(async move {
+                            let result = tokio::task::spawn_blocking(move || {
+                                reflet_session::psn::login_code(&value)
+                            })
+                            .await;
+                            match result {
+                                Ok(Ok(session)) => {
+                                    status.set(reflet_session::psn::status());
+                                    note.set(format!(
+                                        "PSN connected. {} console(s) found.",
+                                        session.consoles.len()
+                                    ));
+                                    summary.set(Some(session));
+                                }
+                                Ok(Err(error)) => note.set(error),
+                                Err(error) => note.set(format!("PSN task failed: {error}")),
+                            }
+                            busy.set(false);
+                        });
+                    },
+                    "Validate code"
+                }
+            }
+            if !consoles.is_empty() {
+                div { class: "hairline" }
+                p { class: "field-label", "Consoles on this account" }
+                for console in consoles {
+                    div { class: "psn-console",
+                        div {
+                            p { class: "toggle-title", "{console.name}" }
+                            p { class: "psn-duid", "{console.duid}" }
+                        }
+                        span {
+                            class: if console.remote_play_enabled { "badge" } else { "badge pending" },
+                            if console.remote_play_enabled { "Remote Play" } else { "Remote Play off" }
+                        }
+                    }
+                }
+            }
+            p { class: "note", aria_live: "polite", "{note}" }
+        }
+        p { class: "note",
+            "PSN streaming (remote play data, WebSocket/holepunch and RUDP) is the next transport step; this page already authenticates the account and lists its consoles."
+        }
+    }
+}
+
+fn refresh_psn_session(
+    mut status: Signal<reflet_session::psn::PsnStatus>,
+    mut summary: Signal<Option<reflet_session::psn::PsnSummary>>,
+    mut note: Signal<String>,
+    mut busy: Signal<bool>,
+) {
+    if busy() {
+        return;
+    }
+    busy.set(true);
+    note.set("Refreshing PSN session…".to_string());
+    spawn(async move {
+        let result = tokio::task::spawn_blocking(reflet_session::psn::refresh_saved).await;
+        match result {
+            Ok(Ok(session)) => {
+                status.set(reflet_session::psn::status());
+                note.set(format!("{} console(s) found.", session.consoles.len()));
+                summary.set(Some(session));
+            }
+            Ok(Err(error)) => note.set(error),
+            Err(error) => note.set(format!("PSN task failed: {error}")),
+        }
+        busy.set(false);
+    });
 }
 
 fn console_meta(console: &ConsoleEntry) -> String {

@@ -32,8 +32,10 @@ The Rust migration is in progress, phase by phase:
   tests: RpCrypt (byte-exact against the C reference), HTTP/CTRL framing,
   Takion handshake, BIG/BANG, STREAMINFO, the AV/feedback loop and the
   launch spec. `cargo run -p reflet-cli -- probe` prints the negotiated
-  session. Remaining: the PSN/RUDP internet path and Rust-side re-registration
-  (the client reuses the existing registration stored by the previous app).
+  session. PSN account authentication and the account console list are ported:
+  OAuth refresh/code exchange, account resolution and the console list, with a
+  `reflet psn` diagnostic command. Remaining: the PSN remote-play data exchange,
+  WebSocket/holepunch, RUDP control, PSN registration and the PSN media stream.
 - **Phase 3 — media:** done. Controller input through gilrs, stereo output
   through cpal, pure-Rust Opus decoding, pure-Rust HEVC decoding with BT.709
   conversion, and the native wgpu surface with aspect-fit letterboxing. The
@@ -46,8 +48,13 @@ The Rust migration is in progress, phase by phase:
   audio settings through; Settings exposes diagnostics and the logs folder;
   keyboard focus rings, labels, reduced-motion support and the narrow-window
   layout are in place. The window closes cleanly when the console ends the
-  session.
-- **Phase 5 — cross-platform validation and cleanup:** in progress. The local
+  session. A PSN account page signs in, validates the OAuth redirect code, lists
+  the account consoles and stores the refresh token locally (0600, never in the
+  source tree).
+- **Phase 5 — cross-platform validation and cleanup:** in progress. The PSN
+  account flow is validated live (account resolved, console PS5-379 listed with
+  Remote Play enabled); PSN streaming still needs the holepunch/RUDP transport.
+  The local
   handshake, BIG/BANG key exchange, STREAMINFO and real HEVC/Opus decoding are
   validated against the console. The console currently closes the session with
   `Server shutting down` after a few frames; the reference C++ client shows the

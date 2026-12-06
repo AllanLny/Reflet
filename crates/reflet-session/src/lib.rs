@@ -9,6 +9,7 @@ pub mod console;
 pub mod logging;
 pub mod paths;
 pub mod process;
+pub mod psn;
 pub mod stream;
 
 pub use process::{LaunchSettings, StreamProcess, StreamStatus};
