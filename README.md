@@ -35,7 +35,9 @@ The Rust migration is in progress, phase by phase:
   session. PSN account authentication and the account console list are ported:
   OAuth refresh/code exchange, account resolution and the console list, with a
   `reflet psn` diagnostic command. Remaining: the PSN remote-play data exchange,
-  WebSocket/holepunch, RUDP control, PSN registration and the PSN media stream.
+  WebSocket/holepunch, PSN registration and the PSN media stream. RUDP framing,
+  nested messages and the INIT/COOKIE/SESSION/ACK handshake are ported with
+  tests.
 - **Phase 3 — media:** done. Controller input through gilrs, stereo output
   through cpal, pure-Rust Opus decoding, pure-Rust HEVC decoding with BT.709
   conversion, and the native wgpu surface with aspect-fit letterboxing. The

@@ -4,6 +4,8 @@
 //! crate or printed in logs. Tokens stay in memory except for the local store
 //! owned by the application layer.
 
+pub mod rudp;
+
 use std::fmt;
 
 use reflet_core::crypto::base64_encode;
