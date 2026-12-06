@@ -19,6 +19,26 @@ client reaches parity.
 | `crates/reflet-cli` | Headless client for tests, debugging and power users |
 | `legacy/` | The previous C++ implementation, kept as the behavioural oracle |
 
+## Status
+
+The Rust migration is in progress, phase by phase:
+
+- **Phase 0 — repository and CI/CD:** done. CI runs formatting, clippy and
+  tests on macOS, Windows and Linux; `v*` tags build checksummed release
+  artifacts.
+- **Phase 1 — Dioxus shell:** done. Console home, onboarding, stream settings,
+  light/auto/dark themes, and the native winit + wgpu stream surface.
+- **Phase 2 — protocol core:** crypto, GKCrypt, feedback encoding, Takion
+  headers and AV parsing, protobuf messages, ECDH and the launch spec are
+  ported with tests. Remaining: RUDP/transport, the CTRL channel, the
+  registration cipher, and the PSN stack.
+- **Phase 3 — media:** in progress. Controller input through gilrs and stereo
+  output through cpal are in place (`cargo run -p reflet-media --example
+  input_probe`, `--example audio_tone`). Remaining: Opus decoding and video
+  decode/presentation.
+- **Phase 4 — UI wiring:** pending the session core.
+- **Phase 5 — cross-platform validation and cleanup:** pending.
+
 ## Build
 
 The Rust toolchain is pinned in `rust-toolchain.toml` (stable).

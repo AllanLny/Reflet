@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod ecdh;
 pub mod feedback;
 pub mod gkcrypt;
+pub mod input_mapping;
 pub mod launch_spec;
 pub mod messages;
 pub mod protobuf;

@@ -11,3 +11,6 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+reflet-core = { path = "../reflet-core" }
+cpal = "0.18"
+gilrs = "0.11"
