@@ -5,6 +5,7 @@
 //! encoding and AV parsing. OS-specific media and UI code stays out of this
 //! crate.
 
+pub mod audio_header;
 pub mod crypto;
 pub mod ecdh;
 pub mod feedback;
