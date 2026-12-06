@@ -1,7 +1,7 @@
 //! Dioxus components for the Reflet shell.
 
 use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use dioxus::html::Key;
@@ -92,7 +92,7 @@ pub fn App() -> Element {
         }
     });
     let mut settings_open = use_signal(|| std::env::var("REFLET_UI_SETTINGS").is_ok());
-    let process = use_signal(|| None::<StreamProcess>);
+    let mut process = use_signal(|| None::<StreamProcess>);
     let mut note = use_signal(|| {
         String::from("Ready. Play starts the loopback media session in a native window.")
     });
@@ -105,9 +105,31 @@ pub fn App() -> Element {
         }
     });
 
+    let mut autoplay_started = use_signal(|| false);
     use_effect(move || {
-        if std::env::var("REFLET_UI_AUTOPLAY").is_ok() && process.read().is_none() {
+        if std::env::var("REFLET_UI_AUTOPLAY").is_ok()
+            && !autoplay_started()
+            && process.read().is_none()
+        {
+            autoplay_started.set(true);
             start_stream(process, settings, note);
+        }
+    });
+
+    use_future(move || async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            let stopped = {
+                let mut slot = process.write();
+                match slot.as_mut() {
+                    Some(stream) => !matches!(stream.poll(), StreamStatus::Streaming),
+                    None => false,
+                }
+            };
+            if stopped {
+                let _ = process.write().take();
+                note.set("Session ended. The stream window was closed.".to_string());
+            }
         }
     });
 
@@ -763,16 +785,19 @@ fn stop_stream(mut process: Signal<Option<StreamProcess>>, mut note: Signal<Stri
 fn toggle_stream(
     mut process: Signal<Option<StreamProcess>>,
     settings: Signal<UiSettings>,
-    note: Signal<String>,
+    mut note: Signal<String>,
 ) {
-    let running = {
+    let state = {
         let mut slot = process.write();
         slot.as_mut()
-            .is_some_and(|stream| matches!(stream.poll(), StreamStatus::Streaming))
+            .map(|stream| matches!(stream.poll(), StreamStatus::Streaming))
     };
-    if running {
-        stop_stream(process, note);
-    } else {
-        start_stream(process, settings, note);
+    match state {
+        Some(true) => stop_stream(process, note),
+        Some(false) => {
+            let _ = process.write().take();
+            note.set("Session ended. The stream window was closed.".to_string());
+        }
+        None => start_stream(process, settings, note),
     }
 }
