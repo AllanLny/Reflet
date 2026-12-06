@@ -22,7 +22,10 @@ pub fn data_dir() -> Option<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("APPDATA").map(|directory| PathBuf::from(directory).join("Reflet"))
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| home().map(|home| home.join("AppData").join("Roaming")))
+            .map(|directory| directory.join("Reflet"))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
