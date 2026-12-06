@@ -6,6 +6,7 @@
 //! crate.
 
 pub mod crypto;
+pub mod feedback;
 pub mod gkcrypt;
 
 /// Crate version, useful in logs and diagnostics.
