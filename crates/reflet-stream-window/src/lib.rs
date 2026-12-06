@@ -239,6 +239,7 @@ struct StreamApp {
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
     sink: FrameSink,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     hud: Option<Hud>,
     hud_visible: bool,
     hud_label: String,
@@ -246,11 +247,16 @@ struct StreamApp {
 }
 
 impl StreamApp {
-    fn new(sink: FrameSink, hud_label: String) -> Self {
+    fn new(
+        sink: FrameSink,
+        hud_label: String,
+        stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Self {
         Self {
             window: None,
             gpu: None,
             sink,
+            stop,
             hud: None,
             hud_visible: std::env::var("REFLET_HUD").map_or(true, |value| value != "0"),
             hud_label,
@@ -649,7 +655,13 @@ impl ApplicationHandler for StreamApp {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(stop) = &self.stop {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                event_loop.exit();
+                return;
+            }
+        }
         if let Some(window) = &self.window {
             window.request_redraw();
         }
@@ -663,8 +675,17 @@ pub fn open_window(sink: FrameSink) -> Result<(), String> {
 
 /// Opens the native stream window with a HUD label (codec, source).
 pub fn open_window_with_label(sink: FrameSink, label: &str) -> Result<(), String> {
+    open_window_with_label_and_stop(sink, label, None)
+}
+
+/// Opens the window and closes it when `stop` is set by the session.
+pub fn open_window_with_label_and_stop(
+    sink: FrameSink,
+    label: &str,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|error| format!("event loop failed: {error}"))?;
-    let mut app = StreamApp::new(sink, label.to_string());
+    let mut app = StreamApp::new(sink, label.to_string(), stop);
     event_loop
         .run_app(&mut app)
         .map_err(|error| format!("stream window failed: {error}"))?;

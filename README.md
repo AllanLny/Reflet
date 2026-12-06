@@ -28,10 +28,12 @@ The Rust migration is in progress, phase by phase:
   artifacts.
 - **Phase 1 — Dioxus shell:** done. Console home, onboarding, stream settings,
   light/auto/dark themes, and the native winit + wgpu stream surface.
-- **Phase 2 — protocol core:** crypto, GKCrypt, feedback encoding, Takion
-  headers and AV parsing, protobuf messages, ECDH and the launch spec are
-  ported with tests. Remaining: RUDP/transport, the CTRL channel, the
-  registration cipher, and the PSN stack.
+- **Phase 2 — protocol core:** the local-network session path is ported with
+  tests: RpCrypt (byte-exact against the C reference), HTTP/CTRL framing,
+  Takion handshake, BIG/BANG, STREAMINFO, the AV/feedback loop and the
+  launch spec. `cargo run -p reflet-cli -- probe` prints the negotiated
+  session. Remaining: the PSN/RUDP internet path and Rust-side re-registration
+  (the client reuses the existing registration stored by the previous app).
 - **Phase 3 — media:** done. Controller input through gilrs, stereo output
   through cpal, pure-Rust Opus decoding, pure-Rust HEVC decoding with BT.709
   conversion, and the native wgpu surface with aspect-fit letterboxing. The
@@ -39,12 +41,19 @@ The Rust migration is in progress, phase by phase:
   toggle it. Try the real decode path with `cargo run -p reflet-cli -- stream`.
 - **Phase 4 — UI wiring:** done for the shell. Settings, consoles and the last
   session persist in the platform data directory; the onboarding wizard saves a
-  console (the handshake completes with the console transport); Play launches
-  the stream process and reports streaming state; Settings exposes the audio
-  controls, diagnostics and the logs folder; keyboard focus rings, labels,
-  reduced-motion support and the narrow-window layout are in place. The real
-  console session still depends on the phase 2 transport and PSN stack.
-- **Phase 5 — cross-platform validation and cleanup:** pending.
+  console; Play connects to the configured console when credentials exist and
+  falls back to the loopback media session otherwise, passing the quality and
+  audio settings through; Settings exposes diagnostics and the logs folder;
+  keyboard focus rings, labels, reduced-motion support and the narrow-window
+  layout are in place. The window closes cleanly when the console ends the
+  session.
+- **Phase 5 — cross-platform validation and cleanup:** in progress. The local
+  handshake, BIG/BANG key exchange, STREAMINFO and real HEVC/Opus decoding are
+  validated against the console. The console currently closes the session with
+  `Server shutting down` after a few frames; the reference C++ client shows the
+  same behaviour with the same registration, so end-to-end validation awaits a
+  console that keeps the session open (awake, signed in, not updating) or a
+  fresh PIN re-pairing.
 
 ## Build
 

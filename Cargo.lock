@@ -4669,9 +4669,11 @@ dependencies = [
 name = "reflet-session"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
  "reflet-core",
  "reflet-media",
  "reflet-stream-window",
+ "socket2",
 ]
 
 [[package]]
@@ -5280,6 +5282,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd538fb6910ac1099850255cf94a94df6551fbdd602454387d0adb2d1ca6dead"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "socket2"
+version = "0.5.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

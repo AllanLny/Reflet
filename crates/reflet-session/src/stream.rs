@@ -23,6 +23,17 @@ const FRAME_PERIOD: Duration = Duration::from_micros(33_333);
 const AUDIO_PERIOD: Duration = Duration::from_millis(20);
 const AUDIO_STEREO_SAMPLES_PER_PACKET: usize = 960 * 2;
 
+/// Runs the console session when credentials are available, otherwise the
+/// loopback media demo. Set `REFLET_FORCE_LOOPBACK=1` to force the demo.
+pub fn run_stream() -> Result<(), String> {
+    if std::env::var("REFLET_FORCE_LOOPBACK").is_err()
+        && crate::console::load_console_config().is_ok()
+    {
+        return crate::console::run_console_stream();
+    }
+    run_loopback_stream()
+}
+
 /// Decodes the loopback assets, opens the native window and plays until it is
 /// closed.
 pub fn run_loopback_stream() -> Result<(), String> {

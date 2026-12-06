@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use dioxus::html::Key;
 use dioxus::prelude::*;
-use reflet_session::{StreamProcess, StreamStatus};
+use reflet_session::{LaunchSettings, StreamProcess, StreamStatus};
 
 use crate::settings::{relative_time, ConsoleEntry, LastSession, UiSettings};
 use crate::state::{match_preset, QualityPreset};
@@ -94,7 +94,7 @@ pub fn App() -> Element {
     let mut settings_open = use_signal(|| std::env::var("REFLET_UI_SETTINGS").is_ok());
     let mut process = use_signal(|| None::<StreamProcess>);
     let mut note = use_signal(|| {
-        String::from("Ready. Play starts the loopback media session in a native window.")
+        String::from("Ready. Play connects to your console when its credentials are configured.")
     });
     let mut onboarding_seed = use_signal(OnboardingSeed::default);
 
@@ -260,7 +260,7 @@ pub fn App() -> Element {
                         }
                         div { class: "hairline" }
                         p { class: "source",
-                            "Quality: {preset_label}. Play runs the loopback media session; console networking comes next."
+                            "Quality: {preset_label}. Play connects to the configured console; without credentials it runs the loopback media session."
                         }
                         if selected_console.is_none() {
                             div { class: "empty-state",
@@ -754,7 +754,16 @@ fn start_stream(
         existing.stop();
     }
     let snapshot = settings.read().clone();
-    match StreamProcess::launch(snapshot.volume, snapshot.muted) {
+    let launch = LaunchSettings {
+        width: snapshot.quality.width,
+        height: snapshot.quality.height,
+        fps: snapshot.quality.fps,
+        bitrate_kbps: snapshot.quality.bitrate_kbps,
+        hdr: snapshot.quality.hdr,
+        volume: snapshot.volume,
+        muted: snapshot.muted,
+    };
+    match StreamProcess::launch(launch) {
         Ok(stream) => {
             let host = snapshot
                 .consoles
@@ -767,7 +776,7 @@ fn start_stream(
             });
             process.set(Some(stream));
             note.set(
-                "Loopback media session: HEVC and Opus decode into the native window. Close it or press Stop to end."
+                "Session started in the native window. If the console closes it, the reason is in Settings → Diagnostics."
                     .to_string(),
             );
         }

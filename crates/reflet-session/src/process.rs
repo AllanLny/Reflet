@@ -8,6 +8,39 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+/// Stream quality and audio passed to the child process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunchSettings {
+    /// Frame width.
+    pub width: u32,
+    /// Frame height.
+    pub height: u32,
+    /// Frame rate.
+    pub fps: u32,
+    /// Maximum bitrate.
+    pub bitrate_kbps: u32,
+    /// HDR requested.
+    pub hdr: bool,
+    /// Output volume.
+    pub volume: u8,
+    /// Output mute.
+    pub muted: bool,
+}
+
+impl Default for LaunchSettings {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 25_000,
+            hdr: true,
+            volume: 80,
+            muted: false,
+        }
+    }
+}
+
 /// Observable state of the stream process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamStatus {
@@ -26,20 +59,25 @@ pub struct StreamProcess {
 }
 
 impl StreamProcess {
-    /// Starts the stream process with the requested audio settings.
-    pub fn launch(volume: u8, muted: bool) -> Result<Self, String> {
+    /// Starts the stream process with the requested quality and audio.
+    pub fn launch(settings: LaunchSettings) -> Result<Self, String> {
         let executable = std::env::current_exe()
             .map_err(|error| format!("cannot locate the app executable: {error}"))?;
         let mut command = Command::new(executable);
         command
             .arg("--stream")
-            .env("REFLET_VOLUME", volume.min(100).to_string());
-        if muted {
+            .env("REFLET_VOLUME", settings.volume.min(100).to_string())
+            .env("REFLET_WIDTH", settings.width.to_string())
+            .env("REFLET_HEIGHT", settings.height.to_string())
+            .env("REFLET_FPS", settings.fps.to_string())
+            .env("REFLET_BITRATE", settings.bitrate_kbps.to_string())
+            .env("REFLET_HDR", if settings.hdr { "1" } else { "0" });
+        if settings.muted {
             command.env("REFLET_MUTED", "1");
         } else {
             command.env_remove("REFLET_MUTED");
         }
-        let log = crate::logging::create_session_log(volume, muted).ok();
+        let log = crate::logging::create_session_log(settings.volume, settings.muted).ok();
         if let Some((_, file)) = &log {
             if let Ok(stdout) = file.try_clone() {
                 command.stdout(Stdio::from(stdout));

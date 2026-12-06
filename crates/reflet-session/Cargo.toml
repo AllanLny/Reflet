@@ -14,3 +14,5 @@ workspace = true
 reflet-core = { path = "../reflet-core" }
 reflet-media = { path = "../reflet-media" }
 reflet-stream-window = { path = "../reflet-stream-window" }
+getrandom = "0.3"
+socket2 = "0.5"

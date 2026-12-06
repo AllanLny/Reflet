@@ -7,13 +7,16 @@
 
 pub mod audio_header;
 pub mod crypto;
+pub mod ctrl;
 pub mod ecdh;
 pub mod feedback;
 pub mod gkcrypt;
+pub mod http;
 pub mod input_mapping;
 pub mod launch_spec;
 pub mod messages;
 pub mod protobuf;
+pub mod rpcrypt;
 pub mod takion;
 pub mod video_frame;
 

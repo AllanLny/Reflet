@@ -5,10 +5,11 @@
 //! the native surface and audio output. Until the console transport lands, the
 //! media source is a bundled loopback stream that exercises the real decoders.
 
+pub mod console;
 pub mod logging;
 pub mod paths;
 pub mod process;
 pub mod stream;
 
-pub use process::{StreamProcess, StreamStatus};
-pub use stream::run_loopback_stream;
+pub use process::{LaunchSettings, StreamProcess, StreamStatus};
+pub use stream::{run_loopback_stream, run_stream};
