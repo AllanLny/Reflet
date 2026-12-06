@@ -11,3 +11,9 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+dioxus = { version = "0.7", features = ["desktop"] }
+base64 = "0.22"
+
+[[bin]]
+name = "reflet-ui"
+path = "src/main.rs"

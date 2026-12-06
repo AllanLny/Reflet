@@ -1,10 +1,21 @@
 //! Dioxus app shell.
 //!
-//! Onboarding, console home, settings and stream HUD will live here. The UI
-//! talks to `reflet-core` through channels and signals; it never implements
-//! protocol or media code.
+//! Onboarding, console home, settings and stream HUD live here. The UI renders
+//! state and sends intents; protocol and media code stay in `reflet-core` and
+//! `reflet-media`.
 
-/// Placeholder: the Dioxus app is wired in phase 1.
-pub fn shell_ready() -> bool {
-    false
+pub mod app;
+pub mod state;
+
+use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
+
+/// Launch the desktop shell.
+pub fn launch() {
+    let window = WindowBuilder::new()
+        .with_title("Reflet")
+        .with_inner_size(LogicalSize::new(1120.0, 760.0))
+        .with_min_inner_size(LogicalSize::new(900.0, 640.0));
+    dioxus::LaunchBuilder::desktop()
+        .with_cfg(Config::new().with_window(window))
+        .launch(app::App);
 }
