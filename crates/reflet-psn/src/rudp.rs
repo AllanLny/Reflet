@@ -247,7 +247,7 @@ impl<T: RudpTransport> Rudp<T> {
 
     fn next_counter(&mut self) -> u16 {
         let current = self.counter;
-        self.counter = if current >= u16::MAX { 0 } else { current + 1 };
+        self.counter = if current == u16::MAX { 0 } else { current + 1 };
         current
     }
 
