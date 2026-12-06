@@ -11,6 +11,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+reflet-core = { path = "../reflet-core" }
 pollster = "0.4"
 wgpu = "24"
 winit = "0.30"

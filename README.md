@@ -32,10 +32,11 @@ The Rust migration is in progress, phase by phase:
   headers and AV parsing, protobuf messages, ECDH and the launch spec are
   ported with tests. Remaining: RUDP/transport, the CTRL channel, the
   registration cipher, and the PSN stack.
-- **Phase 3 — media:** in progress. Controller input through gilrs and stereo
-  output through cpal are in place (`cargo run -p reflet-media --example
-  input_probe`, `--example audio_tone`). Remaining: Opus decoding and video
-  decode/presentation.
+- **Phase 3 — media:** in progress. Controller input through gilrs, stereo
+  output through cpal, and the native wgpu video surface with aspect-fit
+  letterboxing are in place (`cargo run -p reflet-media --example input_probe`,
+  `--example audio_tone`, `cargo run -p reflet-stream-window --example demo`).
+  Remaining: Opus decoding and the FFmpeg/hardware video decoder.
 - **Phase 4 — UI wiring:** pending the session core.
 - **Phase 5 — cross-platform validation and cleanup:** pending.
 

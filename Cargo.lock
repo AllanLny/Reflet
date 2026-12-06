@@ -4552,6 +4552,7 @@ name = "reflet-stream-window"
 version = "0.1.0"
 dependencies = [
  "pollster",
+ "reflet-core",
  "wgpu",
  "winit",
 ]

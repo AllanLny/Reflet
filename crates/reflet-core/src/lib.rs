@@ -14,6 +14,7 @@ pub mod launch_spec;
 pub mod messages;
 pub mod protobuf;
 pub mod takion;
+pub mod video_frame;
 
 /// Crate version, useful in logs and diagnostics.
 pub fn version() -> &'static str {

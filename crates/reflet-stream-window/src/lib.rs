@@ -2,17 +2,21 @@
 //!
 //! Dioxus Desktop renders inside a webview, which is not a good surface for
 //! 60 fps video. The stream window is therefore a native `winit` + `wgpu`
-//! window on every desktop platform, shared with the UI through the
-//! [`StreamSurface`] trait. This first implementation clears the surface to
-//! the Reflet navy and proves the window/GPU path on all three operating
-//! systems.
+//! window on every desktop platform. Decoded RGBA frames are published through
+//! a [`FrameSink`]; the window keeps the latest one, uploads it as a texture
+//! and draws it as a letterboxed fullscreen quad.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use reflet_core::video_frame::VideoFrame;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowId};
+
+const SHADER: &str = include_str!("shader.wgsl");
+const FRAME_BYTES_PER_ROW_ALIGNMENT: u32 = 256;
 
 /// Control surface used by the Dioxus app to drive the stream window.
 pub trait StreamSurface {
@@ -29,24 +33,64 @@ impl StreamSurface for NativeStreamWindow {
     }
 }
 
+/// Latest-wins frame queue shared with the decoder.
+#[derive(Clone, Default)]
+pub struct FrameSink {
+    frame: Arc<Mutex<Option<VideoFrame>>>,
+}
+
+impl FrameSink {
+    /// Creates an empty sink.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Publishes a frame, replacing any frame not yet presented.
+    pub fn publish(&self, frame: VideoFrame) {
+        if let Ok(mut slot) = self.frame.lock() {
+            *slot = Some(frame);
+        }
+    }
+
+    /// Takes the newest frame, if any.
+    pub fn take_latest(&self) -> Option<VideoFrame> {
+        self.frame.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
+struct FrameTexture {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+}
+
 struct Gpu {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    uniform_buffer: wgpu::Buffer,
+    uniform_bind_group: wgpu::BindGroup,
+    texture_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    frame: Option<FrameTexture>,
 }
 
 struct StreamApp {
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
+    sink: FrameSink,
     error: Option<String>,
 }
 
 impl StreamApp {
-    fn new() -> Self {
+    fn new(sink: FrameSink) -> Self {
         Self {
             window: None,
             gpu: None,
+            sink,
             error: None,
         }
     }
@@ -86,22 +130,221 @@ impl StreamApp {
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("reflet-video-shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("reflet-uniform-layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("reflet-texture-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("reflet-aspect"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("reflet-aspect-bind-group"),
+            layout: &uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("reflet-frame-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("reflet-pipeline-layout"),
+            bind_group_layouts: &[&uniform_layout, &texture_layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("reflet-video-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         self.window = Some(window);
         self.gpu = Some(Gpu {
             surface,
             device,
             queue,
             config,
+            pipeline,
+            uniform_buffer,
+            uniform_bind_group,
+            texture_layout,
+            sampler,
+            frame: None,
         });
         Ok(())
     }
 
+    fn upload(&mut self, frame: &VideoFrame) {
+        let Some(gpu) = &mut self.gpu else {
+            return;
+        };
+        let recreate = match &gpu.frame {
+            Some(existing) => existing.width != frame.width || existing.height != frame.height,
+            None => true,
+        };
+        if recreate {
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("reflet-frame"),
+                size: wgpu::Extent3d {
+                    width: frame.width,
+                    height: frame.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("reflet-frame-bind-group"),
+                layout: &gpu.texture_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&gpu.sampler),
+                    },
+                ],
+            });
+            gpu.frame = Some(FrameTexture {
+                texture,
+                bind_group,
+                width: frame.width,
+                height: frame.height,
+            });
+        }
+
+        let row_bytes = frame.width * 4;
+        let padded_row =
+            row_bytes.div_ceil(FRAME_BYTES_PER_ROW_ALIGNMENT) * FRAME_BYTES_PER_ROW_ALIGNMENT;
+        let mut padded = vec![0_u8; padded_row as usize * frame.height as usize];
+        for row in 0..frame.height as usize {
+            let src = row * row_bytes as usize;
+            let dst = row * padded_row as usize;
+            padded[dst..dst + row_bytes as usize]
+                .copy_from_slice(&frame.rgba[src..src + row_bytes as usize]);
+        }
+        let Some(frame_texture) = &gpu.frame else {
+            return;
+        };
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &frame_texture.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &padded,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: Some(frame.height),
+            },
+            wgpu::Extent3d {
+                width: frame.width,
+                height: frame.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
     fn render(&mut self) {
-        let Some(gpu) = &self.gpu else {
+        if let Some(frame) = self.sink.take_latest() {
+            self.upload(&frame);
+            if let Some(gpu) = &self.gpu {
+                let surface_aspect = gpu.config.width as f32 / gpu.config.height as f32;
+                let video_aspect = frame.width as f32 / frame.height as f32;
+                let (scale_x, scale_y) = if surface_aspect > video_aspect {
+                    (video_aspect / surface_aspect, 1.0)
+                } else {
+                    (1.0, surface_aspect / video_aspect)
+                };
+                let mut uniform = [0_u8; 16];
+                uniform[0..4].copy_from_slice(&scale_x.to_ne_bytes());
+                uniform[4..8].copy_from_slice(&scale_y.to_ne_bytes());
+                gpu.queue.write_buffer(&gpu.uniform_buffer, 0, &uniform);
+            }
+        }
+
+        let Some(gpu) = &mut self.gpu else {
             return;
         };
         let frame = match gpu.surface.get_current_texture() {
             Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                gpu.surface.configure(&gpu.device, &gpu.config);
+                return;
+            }
             Err(_) => return,
         };
         let view = frame
@@ -111,8 +354,8 @@ impl StreamApp {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("reflet-clear"),
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("reflet-video-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
@@ -130,6 +373,12 @@ impl StreamApp {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            if let Some(frame_texture) = &gpu.frame {
+                pass.set_pipeline(&gpu.pipeline);
+                pass.set_bind_group(0, &gpu.uniform_bind_group, &[]);
+                pass.set_bind_group(1, &frame_texture.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
         }
         gpu.queue.submit([encoder.finish()]);
         frame.present();
@@ -171,10 +420,10 @@ impl ApplicationHandler for StreamApp {
     }
 }
 
-/// Opens a native stream window and blocks until the user closes it.
-pub fn open_demo_window() -> Result<(), String> {
+/// Opens the native stream window with a caller-provided frame sink.
+pub fn open_window(sink: FrameSink) -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|error| format!("event loop failed: {error}"))?;
-    let mut app = StreamApp::new();
+    let mut app = StreamApp::new(sink);
     event_loop
         .run_app(&mut app)
         .map_err(|error| format!("stream window failed: {error}"))?;
@@ -182,4 +431,51 @@ pub fn open_demo_window() -> Result<(), String> {
         return Err(error);
     }
     Ok(())
+}
+
+/// Opens the stream window with an animated test pattern.
+pub fn open_demo_window() -> Result<(), String> {
+    let sink = FrameSink::new();
+    let producer = sink.clone();
+    std::thread::spawn(move || {
+        let mut tick = 0_u32;
+        loop {
+            producer.publish(test_pattern(960, 540, tick));
+            tick = tick.wrapping_add(1);
+            std::thread::sleep(Duration::from_millis(33));
+        }
+    });
+    open_window(sink)
+}
+
+fn test_pattern(width: u32, height: u32, tick: u32) -> VideoFrame {
+    const BARS: [(u8, u8, u8); 7] = [
+        (235, 64, 52),
+        (242, 148, 48),
+        (244, 214, 72),
+        (96, 200, 96),
+        (72, 156, 240),
+        (132, 96, 220),
+        (220, 120, 200),
+    ];
+    let mut rgba = vec![0_u8; VideoFrame::byte_len(width, height)];
+    let bar_width = (width / BARS.len() as u32).max(1);
+    let band = (tick * 7) % width;
+    for y in 0..height {
+        for x in 0..width {
+            let mut color = BARS[((x / bar_width) as usize).min(BARS.len() - 1)];
+            if x >= band && x < band.saturating_add(40) {
+                color = (245, 245, 245);
+            }
+            if y > height * 2 / 3 {
+                color = (24, 28, 36);
+            }
+            let index = ((y * width + x) * 4) as usize;
+            rgba[index] = color.0;
+            rgba[index + 1] = color.1;
+            rgba[index + 2] = color.2;
+            rgba[index + 3] = 255;
+        }
+    }
+    VideoFrame::new(width, height, rgba).expect("frame size matches")
 }
