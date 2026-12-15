@@ -3,8 +3,13 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TARGET="${REFLET_TARGET:-}"
 APP="${REFLET_APP_PATH:-$ROOT/build/Reflet.app}"
-BIN="$ROOT/target/release/reflet-ui"
+if [[ -n "$TARGET" ]]; then
+  BIN="$ROOT/target/$TARGET/release/reflet-ui"
+else
+  BIN="$ROOT/target/release/reflet-ui"
+fi
 SIGNING_KEYCHAIN="${REFLET_SIGNING_KEYCHAIN:-$HOME/Library/Keychains/reflet-signing.keychain-db}"
 SIGNING_KEYCHAIN_PASSWORD="${REFLET_SIGNING_KEYCHAIN_PASSWORD:-reflet}"
 CODESIGN_KEYCHAIN_ARGS=()
@@ -26,7 +31,13 @@ VERSION="${REFLET_BUNDLE_VERSION:-0.1.0}"
 BUILD="${REFLET_BUNDLE_BUILD:-1}"
 
 cd "$ROOT"
-cargo build --release -p reflet-ui
+if [[ "${REFLET_SKIP_BUILD:-0}" != "1" ]]; then
+  if [[ -n "$TARGET" ]]; then
+    cargo build --release --target "$TARGET" -p reflet-ui
+  else
+    cargo build --release -p reflet-ui
+  fi
+fi
 
 if [[ ! -x "$BIN" ]]; then
   echo "missing release binary: $BIN" >&2
@@ -75,8 +86,21 @@ PLIST
 
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
-if [[ -f "$ROOT/build/AppIcon.iconset/icon_512x512@2x.png" ]]; then
-  iconutil -c icns "$ROOT/build/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
+ICONSET="$ROOT/build/AppIcon.iconset"
+if [[ ! -f "$ICONSET/icon_512x512@2x.png" && -f "$ROOT/assets/icon.png" ]]; then
+  mkdir -p "$ICONSET"
+  for spec in \
+    "16 icon_16x16.png" "32 icon_16x16@2x.png" \
+    "32 icon_32x32.png" "64 icon_32x32@2x.png" \
+    "128 icon_128x128.png" "256 icon_128x128@2x.png" \
+    "256 icon_256x256.png" "512 icon_256x256@2x.png" \
+    "512 icon_512x512.png" "1024 icon_512x512@2x.png"; do
+    set -- $spec
+    sips -z "$1" "$1" "$ROOT/assets/icon.png" --out "$ICONSET/$2" >/dev/null
+  done
+fi
+if [[ -f "$ICONSET/icon_512x512@2x.png" ]]; then
+  iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 fi
 if [[ -f "$ROOT/crates/reflet-ui/assets/mark.png" ]]; then
   cp "$ROOT/crates/reflet-ui/assets/mark.png" "$APP/Contents/Resources/mark.png"
@@ -88,8 +112,23 @@ fi
 # Reflet is intentionally not sandboxed: its existing configuration and PSN
 # registration live in the user's Application Support directory. Hardened
 # runtime plus stable signing keeps TCC permissions attributable to the app.
-codesign --force --options runtime "${CODESIGN_KEYCHAIN_ARGS[@]}" --sign "$IDENTITY" "$APP"
+if [[ ${#CODESIGN_KEYCHAIN_ARGS[@]} -gt 0 ]]; then
+  codesign --force --options runtime "${CODESIGN_KEYCHAIN_ARGS[@]}" --sign "$IDENTITY" "$APP"
+else
+  codesign --force --options runtime --sign "$IDENTITY" "$APP"
+fi
 codesign --verify --deep --strict --verbose=2 "$APP"
+
+DMG="${REFLET_DMG_PATH:-}"
+if [[ -n "$DMG" ]]; then
+  STAGE="$(mktemp -d)"
+  cp -R "$APP" "$STAGE/Reflet.app"
+  ln -s /Applications "$STAGE/Applications"
+  rm -f "$DMG"
+  hdiutil create -volname "Reflet" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+  rm -rf "$STAGE"
+  echo "built $DMG"
+fi
 
 echo "built $APP"
 echo "identity: $IDENTITY"
