@@ -23,6 +23,15 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
+    env:
+      # Optional Apple code signing / notarization secrets. When absent the
+      # macOS app is ad-hoc signed and users open it via Privacy & Security.
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux dependencies
@@ -40,6 +49,20 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --target ${{ matrix.target }} -p reflet-cli -p reflet-ui
+      - name: Import Apple signing certificate
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/reflet-signing.keychain-db"
+          echo "$APPLE_CERTIFICATE" | base64 -D > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "" "$KEYCHAIN"
+          security default-keychain -s "$KEYCHAIN"
+          security unlock-keychain -p "" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
       - name: Package
         shell: bash
         run: |
@@ -57,19 +80,42 @@ jobs:
             cp "target/${{ matrix.target }}/release/reflet-ui" dist/
             tar -czf "${NAME}.tar.gz" -C dist reflet reflet-ui
             shasum -a 256 "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"
+            IDENTITY="${APPLE_SIGNING_IDENTITY:-}"
+            if [ -z "$IDENTITY" ] && security find-identity -v -p codesigning 2>/dev/null | grep -q "Developer ID Application"; then
+              IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application[^"]*\)".*/\1/p' | head -1)"
+            fi
             REFLET_TARGET="${{ matrix.target }}" \
               REFLET_SKIP_BUILD=1 \
               REFLET_APP_PATH="$PWD/dist/Reflet.app" \
               REFLET_DMG_PATH="$PWD/${NAME}.dmg" \
               REFLET_BUNDLE_VERSION="$VERSION" \
+              CODESIGN_IDENTITY="$IDENTITY" \
               ./scripts/package_macos.sh
-            shasum -a 256 "${NAME}.dmg" > "${NAME}.dmg.sha256"
           else
             cp "target/${{ matrix.target }}/release/reflet" dist/
             cp "target/${{ matrix.target }}/release/reflet-ui" dist/
             tar -czf "${NAME}.tar.gz" -C dist reflet reflet-ui
             sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"
           fi
+      - name: Notarize DMG
+        if: runner.os == 'macOS' && env.APPLE_ID != '' && env.APPLE_APP_PASSWORD != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          NAME="reflet-${VERSION}-${{ matrix.target }}"
+          xcrun notarytool submit "${NAME}.dmg" \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" --wait
+          xcrun stapler staple "${NAME}.dmg"
+      - name: Checksum DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          NAME="reflet-${VERSION}-${{ matrix.target }}"
+          shasum -a 256 "${NAME}.dmg" > "${NAME}.dmg.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}

@@ -112,10 +112,16 @@ fi
 # Reflet is intentionally not sandboxed: its existing configuration and PSN
 # registration live in the user's Application Support directory. Hardened
 # runtime plus stable signing keeps TCC permissions attributable to the app.
+TIMESTAMP_ARGS=()
+if [[ "$IDENTITY" != "-" ]]; then
+  # Notarization requires a secure timestamp on a Developer ID signature.
+  TIMESTAMP_ARGS=(--timestamp)
+fi
 if [[ ${#CODESIGN_KEYCHAIN_ARGS[@]} -gt 0 ]]; then
-  codesign --force --options runtime "${CODESIGN_KEYCHAIN_ARGS[@]}" --sign "$IDENTITY" "$APP"
+  codesign --force --options runtime "${TIMESTAMP_ARGS[@]}" \
+    "${CODESIGN_KEYCHAIN_ARGS[@]}" --sign "$IDENTITY" "$APP"
 else
-  codesign --force --options runtime --sign "$IDENTITY" "$APP"
+  codesign --force --options runtime "${TIMESTAMP_ARGS[@]}" --sign "$IDENTITY" "$APP"
 fi
 codesign --verify --deep --strict --verbose=2 "$APP"
 
@@ -124,6 +130,15 @@ if [[ -n "$DMG" ]]; then
   STAGE="$(mktemp -d)"
   cp -R "$APP" "$STAGE/Reflet.app"
   ln -s /Applications "$STAGE/Applications"
+  # Finder layout template: background picture and icon positions
+  # (.DS_Store refers to the "Reflet" volume name, matching -volname below).
+  if [[ -d "$ROOT/assets/dmg" ]]; then
+    mkdir -p "$STAGE/.background"
+    [[ -f "$ROOT/assets/dmg/background.png" ]] && \
+      cp "$ROOT/assets/dmg/background.png" "$STAGE/.background/background.png"
+    [[ -f "$ROOT/assets/dmg/.DS_Store" ]] && \
+      cp "$ROOT/assets/dmg/.DS_Store" "$STAGE/.DS_Store"
+  fi
   rm -f "$DMG"
   hdiutil create -volname "Reflet" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
   rm -rf "$STAGE"

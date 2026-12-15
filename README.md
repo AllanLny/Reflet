@@ -83,7 +83,17 @@ whether IOHID sees a controller and how many reports/transitions it received.
 
 Tagging `v*` triggers the release workflow: macOS, Windows and Linux artifacts
 are built, archived with SHA-256 checksums, and attached to a draft GitHub
-release. Every push and pull request runs formatting, clippy and tests on the
+release. The macOS artifacts include a signed `Reflet.app` inside a `.dmg`
+(both `aarch64-apple-darwin` and `x86_64-apple-darwin`).
+
+If the release is ad-hoc signed (no Apple Developer ID secrets configured in
+the repository), macOS blocks the first launch with "Apple could not verify
+Reflet": open **System Settings → Privacy & Security → Open Anyway**, or run
+`xattr -dr com.apple.quarantine /Applications/Reflet.app` after dragging the app
+to Applications. Configuring the `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`,
+`APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD`
+secrets makes CI sign with a Developer ID and notarize the DMG, which removes
+the prompt. Every push and pull request runs formatting, clippy and tests on the
 three operating systems.
 
 ## Legal

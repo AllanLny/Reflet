@@ -2,6 +2,7 @@ build/
 target/
 .cache/
 .DS_Store
+!assets/dmg/.DS_Store
 compile_commands.json
 *.swp
 .idea/
