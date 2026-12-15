@@ -10,12 +10,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reflet_core::audio_header::AudioFormat;
+use reflet_core::audio_levels::AudioLevels;
+use reflet_core::stream_controls::AudioCommand;
 use reflet_core::video_frame::VideoFrame;
 use reflet_media::audio::AudioOutput;
 use reflet_media::hevc::HevcDecoder;
 use reflet_media::opus::OpusDecoder;
 use reflet_media::video::{VideoConfig, VideoDecoder};
-use reflet_stream_window::{open_window_with_label, FrameSink};
+use reflet_stream_window::FrameSink;
 
 const VIDEO: &[u8] = include_bytes!("../assets/loopback.h265");
 const AUDIO: &[u8] = include_bytes!("../assets/loopback_audio.opus");
@@ -23,15 +25,21 @@ const FRAME_PERIOD: Duration = Duration::from_micros(33_333);
 const AUDIO_PERIOD: Duration = Duration::from_millis(20);
 const AUDIO_STEREO_SAMPLES_PER_PACKET: usize = 960 * 2;
 
-/// Runs the console session when credentials are available, otherwise the
-/// loopback media demo. Set `REFLET_FORCE_LOOPBACK=1` to force the demo.
+/// Runs the console session when credentials are available. The loopback demo
+/// is only used when explicitly requested with `REFLET_FORCE_LOOPBACK=1`.
 pub fn run_stream() -> Result<(), String> {
-    if std::env::var("REFLET_FORCE_LOOPBACK").is_err()
-        && crate::console::load_console_config().is_ok()
-    {
+    if let Ok(duid) = std::env::var("REFLET_PSN_CONSOLE_DUID") {
+        if !duid.trim().is_empty() {
+            return crate::psn_stream::run_psn_stream_for(&duid);
+        }
+    }
+    if std::env::var("REFLET_FORCE_LOOPBACK").is_ok() {
+        return run_loopback_stream();
+    }
+    if crate::console::load_console_config().is_ok() {
         return crate::console::run_console_stream();
     }
-    run_loopback_stream()
+    Err("no console configured; pair a PS5 or set REFLET_FORCE_LOOPBACK=1".to_string())
 }
 
 /// Decodes the loopback assets, opens the native window and plays until it is
@@ -41,14 +49,29 @@ pub fn run_loopback_stream() -> Result<(), String> {
     let audio = decode_audio()?;
 
     let sink = FrameSink::new();
+    let levels = AudioLevels::default();
+    let volume = std::env::var("REFLET_VOLUME")
+        .ok()
+        .and_then(|value| value.parse::<u8>().ok())
+        .unwrap_or(20);
+    levels.set_volume(f32::from(volume) / 100.0);
+    levels.set_muted(std::env::var("REFLET_MUTED").is_ok());
     let stop = Arc::new(AtomicBool::new(false));
+    let (controls, audio_commands) = reflet_core::stream_controls::StreamControls::channel();
     let worker = {
         let sink = sink.clone();
         let stop = Arc::clone(&stop);
-        std::thread::spawn(move || playback(frames, audio, sink, stop))
+        let levels = levels.clone();
+        std::thread::spawn(move || playback(frames, audio, sink, stop, levels, audio_commands))
     };
 
-    let result = open_window_with_label(sink, "HEVC · loopback");
+    let result = reflet_stream_window::open_window_with_label_and_stop_and_levels(
+        sink,
+        "",
+        None,
+        levels,
+        Some(controls),
+    );
     stop.store(true, Ordering::Relaxed);
     worker
         .join()
@@ -104,23 +127,33 @@ fn decode_audio() -> Result<Vec<f32>, String> {
     Ok(output)
 }
 
-fn playback(frames: Vec<VideoFrame>, audio: Vec<f32>, sink: FrameSink, stop: Arc<AtomicBool>) {
-    let output = AudioOutput::new().ok();
-    if let Some(output) = &output {
-        let volume = std::env::var("REFLET_VOLUME")
-            .ok()
-            .and_then(|value| value.parse::<u8>().ok())
-            .unwrap_or(20);
-        output.set_volume(f32::from(volume) / 100.0);
-        output.set_muted(std::env::var("REFLET_MUTED").is_ok());
-    }
-
+fn playback(
+    frames: Vec<VideoFrame>,
+    audio: Vec<f32>,
+    sink: FrameSink,
+    stop: Arc<AtomicBool>,
+    levels: AudioLevels,
+    audio_commands: std::sync::mpsc::Receiver<AudioCommand>,
+) {
+    let commands = audio_commands;
+    let levels_for_switch = levels.clone();
+    let mut output = AudioOutput::new_with_levels(levels).ok();
     let mut frame_index = 0;
     let mut audio_offset = 0;
     let mut next_frame = Instant::now();
     let mut next_audio = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
+        while let Ok(command) = commands.try_recv() {
+            let AudioCommand::SetDevice(name) = command;
+            let name = if name.is_empty() { None } else { Some(name) };
+            match AudioOutput::open_named(name.as_deref(), levels_for_switch.clone()) {
+                Ok(next) => output = Some(next),
+                Err(error) => {
+                    eprintln!("audio: cannot switch output to {:?}: {error:?}", name)
+                }
+            }
+        }
         if now >= next_frame {
             sink.publish(frames[frame_index].clone());
             frame_index = (frame_index + 1) % frames.len();

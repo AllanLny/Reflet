@@ -8,6 +8,9 @@ use crate::feedback::{ControllerState, L2, R2};
 /// Radial deadzone applied to both sticks.
 pub const STICK_DEADZONE: f64 = 0.08;
 
+/// Analog trigger value at which the digital L2/R2 bit is asserted.
+pub const TRIGGER_THRESHOLD: u8 = 5;
+
 /// Maps a -1..1 axis to the protocol int16 range, rounding and clamping.
 pub fn axis_to_int16(value: f64) -> i16 {
     let clamped = value.clamp(-1.0, 1.0);
@@ -47,10 +50,10 @@ pub fn merge_state(target: &mut ControllerState, source: &ControllerState) {
     }
     target.l2 = target.l2.max(source.l2);
     target.r2 = target.r2.max(source.r2);
-    if target.l2 > 0 {
+    if target.l2 >= TRIGGER_THRESHOLD {
         target.buttons |= L2;
     }
-    if target.r2 > 0 {
+    if target.r2 >= TRIGGER_THRESHOLD {
         target.buttons |= R2;
     }
 }

@@ -285,9 +285,9 @@ mod tests {
         assert_eq!(frames.len(), 12);
         for frame in &frames {
             assert_eq!((frame.width, frame.height), (64, 64));
-            assert_eq!(frame.rgba.len(), 64 * 64 * 4);
+            assert_eq!(frame.pixels.len(), 64 * 64 * 4);
             assert!(frame
-                .rgba
+                .pixels
                 .chunks(4)
                 .any(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0));
         }

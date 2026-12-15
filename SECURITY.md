@@ -18,5 +18,4 @@ Redact them before sharing.
 
 Reflet talks to a console on your network and to PSN. Security issues in
 pairing, token handling, session authentication, or in the update/release
-pipeline are in scope. The reference implementation under `legacy/` is kept
-for research and is not covered by release builds.
+pipeline are in scope.

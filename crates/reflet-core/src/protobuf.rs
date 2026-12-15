@@ -64,6 +64,18 @@ impl ProtoWriter {
         self.bytes(field, nested.data());
     }
 
+    /// Appends a 64-bit fixed double field.
+    pub fn double(&mut self, field: u32, value: f64) {
+        Self::tag(&mut self.buffer, field, 1);
+        self.buffer.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// Appends a 32-bit fixed float field.
+    pub fn float(&mut self, field: u32, value: f32) {
+        Self::tag(&mut self.buffer, field, 5);
+        self.buffer.extend_from_slice(&value.to_le_bytes());
+    }
+
     /// Encoded bytes.
     pub fn data(&self) -> &[u8] {
         &self.buffer

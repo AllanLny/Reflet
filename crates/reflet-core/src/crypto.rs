@@ -47,10 +47,28 @@ pub fn hmac_sha256_verify(key: &[u8], data: &[u8], expected: &[u8]) -> bool {
 
 /// Encrypts one AES-128 block.
 pub fn aes_ecb_block(key: &Block, input: &Block) -> Block {
-    let cipher = aes::Aes128::new_from_slice(key).expect("AES-128 key is 16 bytes");
-    let mut block = aes::Block::clone_from_slice(input);
-    cipher.encrypt_block(&mut block);
-    block.into()
+    AesEcb::new(key).encrypt_block(input)
+}
+
+/// A cached AES-128 key schedule for the hot packet path.
+pub struct AesEcb {
+    cipher: aes::Aes128,
+}
+
+impl AesEcb {
+    /// Builds the key schedule once.
+    pub fn new(key: &Block) -> Self {
+        Self {
+            cipher: aes::Aes128::new_from_slice(key).expect("AES-128 key is 16 bytes"),
+        }
+    }
+
+    /// Encrypts one block with the cached schedule.
+    pub fn encrypt_block(&self, input: &Block) -> Block {
+        let mut block = aes::Block::clone_from_slice(input);
+        self.cipher.encrypt_block(&mut block);
+        block.into()
+    }
 }
 
 /// Adds an integer to the little-endian counter used by the console.

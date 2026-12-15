@@ -1,7 +1,7 @@
 //! PSN account session storage and application wrappers.
 //!
-//! The refresh token is read from the local store (or the legacy configuration
-//! for an explicit test) and is never compiled into the binary or logged.
+//! The refresh token is read from the local store and is never compiled into
+//! the binary or logged.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,9 @@ struct StoredPsn {
     account_id_decimal: String,
     account_id_base64: String,
     client_duid: String,
+    psn_session_id: String,
+    online_id: String,
+    avatar_url: String,
 }
 
 /// Saved PSN session summary.
@@ -25,6 +28,10 @@ pub struct PsnStatus {
     pub connected: bool,
     /// Decimal account id.
     pub account_id: String,
+    /// Public PSN online id.
+    pub online_id: String,
+    /// PSN profile avatar URL.
+    pub avatar_url: String,
 }
 
 /// Live PSN account summary returned to the UI.
@@ -32,6 +39,10 @@ pub struct PsnStatus {
 pub struct PsnSummary {
     /// Decimal account id.
     pub account_id: String,
+    /// Public PSN online id.
+    pub online_id: String,
+    /// PSN profile avatar URL.
+    pub avatar_url: String,
     /// Account consoles.
     pub consoles: Vec<PsnConsole>,
 }
@@ -72,10 +83,13 @@ fn persist(session: &PsnSession) -> Result<(), String> {
         account_id_decimal: session.account_id_decimal.clone(),
         account_id_base64: session.account_id_base64.clone(),
         client_duid: if previous.client_duid.is_empty() {
-            legacy_client_duid().unwrap_or_else(generate_client_duid)
+            generate_client_duid()
         } else {
             previous.client_duid
         },
+        psn_session_id: previous.psn_session_id,
+        online_id: session.online_id.clone(),
+        avatar_url: session.avatar_url.clone(),
     };
     save_to(&path, &store)
 }
@@ -90,16 +104,11 @@ fn generate_client_duid() -> String {
     duid
 }
 
-fn legacy_client_duid() -> Option<String> {
-    crate::console::legacy_config_value("client_duid").filter(|value| !value.is_empty())
-}
-
 fn client_duid() -> String {
     store_path()
         .and_then(|path| load_from(&path))
         .map(|store| store.client_duid)
         .filter(|value| !value.is_empty())
-        .or_else(legacy_client_duid)
         .unwrap_or_else(generate_client_duid)
 }
 
@@ -110,6 +119,8 @@ pub fn status() -> PsnStatus {
         Some(store) if !store.refresh_token.is_empty() => PsnStatus {
             connected: true,
             account_id: store.account_id_decimal,
+            online_id: store.online_id,
+            avatar_url: store.avatar_url,
         },
         _ => PsnStatus::default(),
     }
@@ -124,7 +135,7 @@ pub fn prepare_login() -> Result<(), String> {
     save_to(
         &path,
         &StoredPsn {
-            client_duid: legacy_client_duid().unwrap_or_else(generate_client_duid),
+            client_duid: generate_client_duid(),
             ..StoredPsn::default()
         },
     )
@@ -144,6 +155,8 @@ pub fn open_authorize_url() -> Result<(), String> {
 fn summary(session: &PsnSession) -> PsnSummary {
     PsnSummary {
         account_id: session.account_id_decimal.clone(),
+        online_id: session.online_id.clone(),
+        avatar_url: session.avatar_url.clone(),
         consoles: session.consoles.clone(),
     }
 }
@@ -173,21 +186,77 @@ pub fn refresh_saved() -> Result<PsnSummary, String> {
     Ok(summary(&session))
 }
 
-/// Uses the legacy configuration's refresh token for a live test.
-///
-/// When Sony rotates the refresh token, both the local store and the legacy
-/// configuration are updated (the latter with a `.bak` backup) so the existing
-/// client keeps working.
-pub fn refresh_from_legacy() -> Result<PsnSummary, String> {
-    let token = crate::console::legacy_config_value("psn_refresh_token")
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "no psn_refresh_token in the legacy configuration".to_string())?;
+/// Credentials kept in memory for the PSN stream process.
+pub struct PsnCredentials {
+    /// Live PSN session (access token in memory only).
+    pub session: PsnSession,
+    /// Client device unique id used for the WebSocket join.
+    pub client_duid: String,
+}
+
+/// Refreshes the saved session and keeps the access token for a PSN stream.
+pub fn refresh_credentials() -> Result<PsnCredentials, String> {
+    let path = store_path().ok_or_else(|| "no application data directory".to_string())?;
+    let stored = load_from(&path).unwrap_or_default();
+    let token = stored.refresh_token.clone();
+    if token.is_empty() {
+        return Err("no saved PSN session".to_string());
+    }
     let session = reflet_psn::refresh(&token).map_err(map_error)?;
     persist(&session)?;
-    if session.refresh_token != token {
-        crate::console::update_legacy_config_value("psn_refresh_token", &session.refresh_token)?;
+    let client_duid = if stored.client_duid.is_empty() {
+        generate_client_duid()
+    } else {
+        stored.client_duid
+    };
+    Ok(PsnCredentials {
+        session,
+        client_duid,
+    })
+}
+
+/// Takes the PSN session id saved by the previous pairing/stream, if any.
+pub fn take_session_id() -> Result<Option<String>, String> {
+    let path = store_path().ok_or_else(|| "no application data directory".to_string())?;
+    let mut store = load_from(&path).unwrap_or_default();
+    let session_id = std::mem::take(&mut store.psn_session_id);
+    if !session_id.is_empty() {
+        save_to(&path, &store)?;
     }
-    Ok(summary(&session))
+    Ok((!session_id.is_empty()).then_some(session_id))
+}
+
+/// Remembers the PSN session id so a crash can clean it up on the next run.
+pub fn remember_session_id(session_id: &str) -> Result<(), String> {
+    let path = store_path().ok_or_else(|| "no application data directory".to_string())?;
+    let mut store = load_from(&path).unwrap_or_default();
+    store.psn_session_id = session_id.to_string();
+    save_to(&path, &store)
+}
+
+/// Clears the remembered PSN session id after a clean finish.
+pub fn clear_session_id() -> Result<(), String> {
+    let path = store_path().ok_or_else(|| "no application data directory".to_string())?;
+    let mut store = load_from(&path).unwrap_or_default();
+    if store.psn_session_id.is_empty() {
+        return Ok(());
+    }
+    store.psn_session_id.clear();
+    save_to(&path, &store)
+}
+
+/// Persists the console registration keys for the PSN stream.
+///
+/// The configuration helper updates the file in place and keeps a `.bak` copy.
+pub fn save_registration(
+    host: &reflet_psn::regist::RegisteredHost,
+    console_ip: &str,
+) -> Result<(), String> {
+    use reflet_core::crypto::hex_encode;
+    crate::console::update_config_value("host", console_ip)?;
+    crate::console::update_config_value("regist_key", &hex_encode(&host.rp_regist_key))?;
+    crate::console::update_config_value("rp_key", &hex_encode(&host.rp_key))?;
+    Ok(())
 }
 
 /// Removes the saved PSN session.
@@ -199,4 +268,30 @@ pub fn clear() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stores_the_psn_session_id_round_trip() {
+        let path = std::env::temp_dir().join(format!(
+            "reflet-psn-store-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        let store = StoredPsn {
+            refresh_token: "token".to_string(),
+            psn_session_id: "session".to_string(),
+            ..StoredPsn::default()
+        };
+        save_to(&path, &store).expect("save");
+        let loaded = load_from(&path).expect("load");
+        assert_eq!(loaded.psn_session_id, "session");
+        let _ = std::fs::remove_file(path);
+    }
 }

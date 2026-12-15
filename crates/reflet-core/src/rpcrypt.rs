@@ -465,6 +465,9 @@ const PS5_HMAC_KEY: [u8; 16] = [
     0x46, 0x46, 0x87, 0xb3, 0x49, 0xca, 0x8c, 0xe8, 0x59, 0xc5, 0x27, 0x0f, 0x5d, 0x7a, 0x69, 0xd6,
 ];
 
+mod registration_tables;
+use registration_tables::{PS5_AEROPAUSE_KEYS_1, PS5_REGISTRATION_KEYS_0};
+
 /// Authenticated RpCrypt state for one console.
 #[derive(Clone)]
 pub struct RpCrypt {
@@ -492,6 +495,54 @@ impl RpCrypt {
                 ^ key_b[index];
         }
         Some(Self { bright, ambassador })
+    }
+
+    /// Builds the PSN registration cipher from the console custom data.
+    pub fn registration_psn(
+        ambassador: &[u8],
+        key_0_off: usize,
+        custom_data1: &[u8],
+        data1: &[u8],
+        data2: &[u8],
+    ) -> Option<Self> {
+        if ambassador.len() != 16
+            || custom_data1.len() != 16
+            || data1.len() != 16
+            || data2.len() != 16
+            || key_0_off >= 0x20
+        {
+            return None;
+        }
+        let custom_bright: Block = data1.try_into().ok()?;
+        let custom_ambassador: Block = data2.try_into().ok()?;
+        let custom = Self {
+            bright: custom_bright,
+            ambassador: custom_ambassador,
+        };
+        let encrypted = custom.encrypt(0, custom_data1);
+        let mut bright = [0_u8; 16];
+        for index in 0..16 {
+            bright[index] = PS5_REGISTRATION_KEYS_0[index * 0x20 + key_0_off] ^ encrypted[index];
+        }
+        Some(Self {
+            bright,
+            ambassador: ambassador.try_into().ok()?,
+        })
+    }
+
+    /// Builds the registration aeropause block for the PSN path.
+    pub fn aeropause_psn(&self, key_1_off: usize) -> Option<[u8; 16]> {
+        if key_1_off >= 0x20 {
+            return None;
+        }
+        let mut aeropause = [0_u8; 16];
+        for index in 0..16 {
+            aeropause[index] = self.ambassador[index]
+                .wrapping_sub(index as u8)
+                .wrapping_add(0x2b)
+                ^ PS5_AEROPAUSE_KEYS_1[index * 0x20 + key_1_off];
+        }
+        Some(aeropause)
     }
 
     /// Derived CFB key.
@@ -562,6 +613,39 @@ mod tests {
 
     fn input() -> Vec<u8> {
         (0..40).map(|index| (index * 3 + 1) as u8).collect()
+    }
+
+    #[test]
+    fn matches_psn_registration_reference_vectors() {
+        let mut ambassador = [0_u8; 16];
+        for (index, value) in ambassador.iter_mut().enumerate() {
+            *value = 0x10 + index as u8;
+        }
+        let mut custom_data1 = [0_u8; 16];
+        let mut data1 = [0_u8; 16];
+        let mut data2 = [0_u8; 16];
+        for index in 0..16 {
+            custom_data1[index] = 0x20 + index as u8;
+            data1[index] = 0x30 + index as u8;
+            data2[index] = 0x40 + index as u8;
+        }
+        let crypt = RpCrypt::registration_psn(&ambassador, 5, &custom_data1, &data1, &data2)
+            .expect("registration cipher");
+        assert_eq!(
+            crypt.bright(),
+            &[
+                0xc6, 0xa9, 0xb7, 0x99, 0xcd, 0x57, 0xaa, 0xd5, 0xba, 0x25, 0x26, 0xdc, 0x76, 0x10,
+                0xaf, 0xe6
+            ]
+        );
+        assert_eq!(crypt.ambassador(), &ambassador);
+        assert_eq!(
+            crypt.aeropause_psn(7).expect("aeropause"),
+            [
+                0x77, 0xbf, 0x55, 0x44, 0x09, 0xbc, 0x0f, 0x16, 0x72, 0x54, 0x66, 0x13, 0xb8, 0x47,
+                0xdf, 0x69
+            ]
+        );
     }
 
     #[test]

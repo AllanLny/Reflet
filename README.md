@@ -4,9 +4,7 @@ Reflet mirrors a PlayStation 5 on your computer, locally. No cloud, no account
 on a third-party server: the console talks to your machine directly.
 
 The project is being rewritten in Rust with a Dioxus frontend for macOS,
-Windows and Linux. The previous native macOS client lives under
-[legacy/](legacy/) and remains the reference implementation until the Rust
-client reaches parity.
+Windows and Linux.
 
 ## Layout
 
@@ -17,7 +15,6 @@ client reaches parity.
 | `crates/reflet-stream-window` | Native winit + wgpu surface for low-latency video |
 | `crates/reflet-ui` | Dioxus app: onboarding, console home, settings, HUD |
 | `crates/reflet-cli` | Headless client for tests, debugging and power users |
-| `legacy/` | The previous C++ implementation, kept as the behavioural oracle |
 
 ## Status
 
@@ -29,7 +26,7 @@ The Rust migration is in progress, phase by phase:
 - **Phase 1 — Dioxus shell:** done. Console home, onboarding, stream settings,
   light/auto/dark themes, and the native winit + wgpu stream surface.
 - **Phase 2 — protocol core:** the local-network session path is ported with
-  tests: RpCrypt (byte-exact against the C reference), HTTP/CTRL framing,
+  tests: RpCrypt (byte-exact), HTTP/CTRL framing,
   Takion handshake, BIG/BANG, STREAMINFO, the AV/feedback loop and the
   launch spec. `cargo run -p reflet-cli -- probe` prints the negotiated
   session. PSN account authentication and the account console list are ported:
@@ -38,11 +35,12 @@ The Rust migration is in progress, phase by phase:
   WebSocket/holepunch, PSN registration and the PSN media stream. RUDP framing,
   nested messages and the INIT/COOKIE/SESSION/ACK handshake are ported with
   tests.
-- **Phase 3 — media:** done. Controller input through gilrs, stereo output
-  through cpal, pure-Rust Opus decoding, pure-Rust HEVC decoding with BT.709
-  conversion, and the native wgpu surface with aspect-fit letterboxing. The
-  stream window shows a live HUD (video fps and resolution); press `H` to
-  toggle it. Try the real decode path with `cargo run -p reflet-cli -- stream`.
+- **Phase 3 — media:** done. Controller input through a dedicated macOS IOHID
+  service (GameController is no longer on the input path), stereo output through
+  cpal, pure-Rust Opus decoding, pure-Rust HEVC decoding with BT.709 conversion,
+  and the native wgpu surface with aspect-fit letterboxing. The stream window
+  shows a live HUD (video fps and resolution); press `H` to toggle it. Try the
+  real decode path with `cargo run -p reflet-cli -- stream`.
 - **Phase 4 — UI wiring:** done for the shell. Settings, consoles and the last
   session persist in the platform data directory; the onboarding wizard saves a
   console; Play connects to the configured console when credentials exist and
@@ -55,14 +53,16 @@ The Rust migration is in progress, phase by phase:
   source tree).
 - **Phase 5 — cross-platform validation and cleanup:** in progress. The PSN
   account flow is validated live (account resolved, console PS5-379 listed with
-  Remote Play enabled); PSN streaming still needs the holepunch/RUDP transport.
+  Remote Play enabled); PSN session setup, WebSocket/holepunch, RUDP registration
+  and CTRL/DATA transport are implemented. Live streaming still depends on the
+  console's Remote Play service accepting the session.
   The local
   handshake, BIG/BANG key exchange, STREAMINFO and real HEVC/Opus decoding are
-  validated against the console. The console currently closes the session with
-  `Server shutting down` after a few frames; the reference C++ client shows the
-  same behaviour with the same registration, so end-to-end validation awaits a
-  console that keeps the session open (awake, signed in, not updating) or a
-  fresh PIN re-pairing.
+  validated against the console. The Takion control channel now reorders and
+  reassembles data, acknowledges complete messages, echoes server heartbeats and
+  retransmits unacknowledged control packets; feedback uses a newest-first
+  history window with idempotent tail resends. Live validation of a session
+  longer than four minutes still requires an awake, signed-in console.
 
 ## Build
 
@@ -72,15 +72,12 @@ The Rust toolchain is pinned in `rust-toolchain.toml` (stable).
 cargo test --workspace
 cargo run -p reflet-cli
 cargo build --release --workspace
+./scripts/package_macos.sh
 ```
 
-The reference C++ app still builds on macOS:
+On macOS, `build/Reflet.app/Contents/MacOS/reflet doctor --controllers` reports
+whether IOHID sees a controller and how many reports/transitions it received.
 
-```sh
-cmake -S legacy -B build-legacy -DCMAKE_BUILD_TYPE=Release
-cmake --build build-legacy -j 3
-./build-legacy/reflet_tests
-```
 
 ## Releases
 

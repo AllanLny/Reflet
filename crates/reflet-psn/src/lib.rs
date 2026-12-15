@@ -4,7 +4,13 @@
 //! crate or printed in logs. Tokens stay in memory except for the local store
 //! owned by the application layer.
 
+pub mod holepunch;
+pub mod psn_session;
+pub mod regist;
+pub mod remote_play;
 pub mod rudp;
+pub mod udp;
+pub mod websocket;
 
 use std::fmt;
 
@@ -50,6 +56,10 @@ pub struct PsnSession {
     pub account_id_decimal: String,
     /// Base64 wire form of the account id.
     pub account_id_base64: String,
+    /// Public PSN online id.
+    pub online_id: String,
+    /// PSN profile avatar URL.
+    pub avatar_url: String,
     /// Account consoles.
     pub consoles: Vec<PsnConsole>,
 }
@@ -61,9 +71,20 @@ impl fmt::Debug for PsnSession {
             .field("access_token", &"<redacted>")
             .field("refresh_token", &"<redacted>")
             .field("account_id_decimal", &self.account_id_decimal)
+            .field("online_id", &self.online_id)
+            .field("avatar_url", &self.avatar_url)
             .field("consoles", &self.consoles)
             .finish()
     }
+}
+
+/// Public PSN profile facts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PsnProfile {
+    /// Public PSN online id.
+    pub online_id: String,
+    /// Profile avatar URL.
+    pub avatar_url: String,
 }
 
 /// PSN failures.
@@ -256,6 +277,67 @@ fn account_id_base64(decimal: &str) -> Option<String> {
     Some(base64_encode(&value.to_le_bytes()))
 }
 
+fn fetch_profile(access_token: &str, account_id_base64: &str) -> Result<PsnProfile, PsnError> {
+    let extra = [
+        ("User-Agent", "RpNetHttpUtilImpl"),
+        ("Accept", "application/json"),
+    ];
+    let urls = [
+        "https://us-prof.np.community.playstation.net/userProfile/v1/users/me/profile2?fields=onlineId,avatarUrls".to_string(),
+        format!(
+            "https://us-prof.np.community.playstation.net/userProfile/v1/users/{}/profile2?fields=onlineId,avatarUrls",
+            percent_encode(account_id_base64)
+        ),
+    ];
+    let mut last_error = None;
+    for url in urls {
+        match get(&url, &format!("Bearer {access_token}"), &extra) {
+            Ok((200, body)) => return parse_profile(&body),
+            Ok((status, body)) => {
+                last_error = Some(PsnError::Http {
+                    status,
+                    detail: snippet(&body),
+                });
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| PsnError::Protocol("profile request failed".into())))
+}
+
+fn parse_profile(body: &str) -> Result<PsnProfile, PsnError> {
+    let json: Value = serde_json::from_str(body)
+        .map_err(|error| PsnError::Protocol(format!("profile is not JSON: {error}")))?;
+    let profile = json.get("profile").unwrap_or(&json);
+    let online_id = profile
+        .get("onlineId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let avatar_url = profile
+        .get("avatarUrls")
+        .and_then(Value::as_array)
+        .map(|urls| {
+            urls.iter()
+                .find(|entry| entry.get("size").and_then(Value::as_str) == Some("l"))
+                .or_else(|| urls.last())
+                .and_then(|entry| entry.get("avatarUrl"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        })
+        .unwrap_or_default();
+    let avatar_url = if let Some(rest) = avatar_url.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        avatar_url
+    };
+    Ok(PsnProfile {
+        online_id,
+        avatar_url,
+    })
+}
+
 fn list_consoles(
     access_token: &str,
     accept_language: Option<&str>,
@@ -324,12 +406,18 @@ fn parse_consoles(body: &str) -> Result<Vec<PsnConsole>, PsnError> {
 
 fn build_session(access_token: String, refresh_token: String) -> Result<PsnSession, PsnError> {
     let (account_id_decimal, account_id_base64) = account_id(&access_token)?;
+    let profile = fetch_profile(&access_token, &account_id_base64).unwrap_or_else(|error| {
+        eprintln!("psn: profile unavailable: {error}");
+        PsnProfile::default()
+    });
     let consoles = list_consoles(&access_token, Some("jp"))?;
     Ok(PsnSession {
         access_token,
         refresh_token,
         account_id_decimal,
         account_id_base64,
+        online_id: profile.online_id,
+        avatar_url: profile.avatar_url,
         consoles,
     })
 }

@@ -11,18 +11,34 @@ pub const PAYLOAD_BIG: u32 = 0;
 pub const PAYLOAD_BANG: u32 = 1;
 /// Heartbeat message type.
 pub const PAYLOAD_HEARTBEAT: u32 = 3;
+/// Corrupt frame notification type.
+pub const PAYLOAD_CORRUPT_FRAME: u32 = 5;
 /// Disconnect message type.
 pub const PAYLOAD_DISCONNECT: u32 = 8;
 /// STREAMINFO message type.
 pub const PAYLOAD_STREAM_INFO: u32 = 13;
 /// STREAMINFO ack message type.
 pub const PAYLOAD_STREAM_INFO_ACK: u32 = 14;
+/// Connection quality report type.
+pub const PAYLOAD_CONNECTION_QUALITY: u32 = 16;
 /// FPS change message type.
 pub const PAYLOAD_FPS_CHANGE: u32 = 20;
+/// IDR request type.
+pub const PAYLOAD_IDR_REQUEST: u32 = 25;
 /// Takion protocol request type.
 pub const PAYLOAD_TAKION_PROTOCOL_REQUEST: u32 = 31;
 /// Takion protocol request ack type.
 pub const PAYLOAD_TAKION_PROTOCOL_REQUEST_ACK: u32 = 32;
+/// Senkusha message type (chiaki senkusha.c).
+pub const PAYLOAD_SENKUSHA: u32 = 12;
+/// Client metric type (Sony Remote Play app upstream).
+pub const PAYLOAD_CLIENT_METRIC: u32 = 17;
+/// Client info type (Sony Remote Play app handshake).
+pub const PAYLOAD_CLIENT_INFO: u32 = 22;
+/// Periodic timestamp type (Sony Remote Play app upstream).
+pub const PAYLOAD_PERIODIC_TIMESTAMP: u32 = 27;
+/// Server settings type.
+pub const PAYLOAD_SERVER_SETTINGS: u32 = 28;
 
 /// Client hello sent after the control channel is up.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -80,6 +96,12 @@ pub struct StreamInfo {
     pub audio_header: Vec<u8>,
     /// Congestion control interval.
     pub congestion_control_interval: u32,
+    /// Start timeout in seconds.
+    pub start_timeout: u32,
+    /// AFK timeout in seconds.
+    pub afk_timeout: u32,
+    /// AFK timeout before disconnect in seconds.
+    pub afk_timeout_disconnect: u32,
 }
 
 fn payload_of(datagram: &[u8], wanted_type: u32, wanted_field: u32) -> Option<&[u8]> {
@@ -221,6 +243,9 @@ pub fn decode_stream_info(datagram: &[u8]) -> Option<StreamInfo> {
                 info.resolutions.push(resolution);
             }
             (2, 2) => info.audio_header = field.bytes.to_vec(),
+            (3, 0) => info.start_timeout = field.varint as u32,
+            (4, 0) => info.afk_timeout = field.varint as u32,
+            (5, 0) => info.afk_timeout_disconnect = field.varint as u32,
             (6, 0) => info.congestion_control_interval = field.varint as u32,
             _ => {}
         }
@@ -236,6 +261,29 @@ pub fn encode_fps_change(fps: u32) -> Vec<u8> {
     outer.uint32(1, PAYLOAD_FPS_CHANGE);
     outer.message(21, &inner);
     outer.into_vec()
+}
+
+/// Encodes a CORRUPTFRAME report (a packet range lost to the console).
+pub fn encode_corrupt_frame(start: u32, end: u32) -> Vec<u8> {
+    let mut inner = ProtoWriter::new();
+    inner.uint32(1, start);
+    inner.uint32(2, end);
+    let mut outer = ProtoWriter::new();
+    outer.uint32(1, PAYLOAD_CORRUPT_FRAME);
+    outer.message(6, &inner);
+    outer.into_vec()
+}
+
+/// Decodes the FPS carried by a `FPSCHANGE` Takion message.
+pub fn decode_fps_change(datagram: &[u8]) -> Option<u32> {
+    let payload = payload_of(datagram, PAYLOAD_FPS_CHANGE, 21)?;
+    let mut reader = ProtoReader::new(payload);
+    while let Some(field) = reader.next_field() {
+        if field.number == 1 && field.wire == 0 {
+            return Some(field.varint as u32);
+        }
+    }
+    None
 }
 
 /// Encodes a controller connection message.
@@ -266,6 +314,205 @@ pub fn encode_type_only(message_type: u32) -> Vec<u8> {
     outer.into_vec()
 }
 
+/// Client crypto state report sent after BANG (Sony Remote Play app).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientInfoMessage {
+    /// Session key echoed from BANG.
+    pub session_key: String,
+    /// Current GCM tag.
+    pub gcm_tag: u32,
+    /// Current key position.
+    pub key_pos: u32,
+}
+
+/// Encodes a CLIENTINFO message.
+pub fn encode_client_info(info: &ClientInfoMessage) -> Vec<u8> {
+    let mut inner = ProtoWriter::new();
+    inner.string(1, &info.session_key);
+    if info.gcm_tag != 0 {
+        inner.uint32(2, info.gcm_tag);
+    }
+    if info.key_pos != 0 {
+        inner.uint32(3, info.key_pos);
+    }
+    let mut outer = ProtoWriter::new();
+    outer.uint32(1, PAYLOAD_CLIENT_INFO);
+    outer.message(23, &inner);
+    outer.into_vec()
+}
+
+/// Server settings advertised by the console.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServerSettings {
+    /// IDR period requested by the console.
+    pub idr_period: u32,
+    /// Whether the console wants periodic timestamps.
+    pub send_periodic_timestamp: bool,
+}
+
+/// Decodes a SERVERSETTINGS message.
+pub fn decode_server_settings(datagram: &[u8]) -> Option<ServerSettings> {
+    let payload = payload_of(datagram, PAYLOAD_SERVER_SETTINGS, 28)?;
+    let mut settings = ServerSettings::default();
+    let mut reader = ProtoReader::new(payload);
+    while let Some(field) = reader.next_field() {
+        match (field.number, field.wire) {
+            (1, 0) => settings.idr_period = field.varint as u32,
+            (2, 0) => settings.send_periodic_timestamp = field.varint != 0,
+            _ => {}
+        }
+    }
+    Some(settings)
+}
+
+/// Encodes a PERIODICTIMESTAMP message.
+pub fn encode_periodic_timestamp(periodic_ts_info: &[u8], version: u32) -> Vec<u8> {
+    let mut inner = ProtoWriter::new();
+    inner.bytes(1, periodic_ts_info);
+    inner.uint32(2, version);
+    let mut outer = ProtoWriter::new();
+    outer.uint32(1, PAYLOAD_PERIODIC_TIMESTAMP);
+    outer.message(27, &inner);
+    outer.into_vec()
+}
+
+/// One ClientMetric pipeline-stage sample (takion.proto ClientMetric).
+#[derive(Clone, Copy, Debug)]
+pub struct ClientMetricStage {
+    /// Category enum value (0-20, e.g. VIDEO_DECODE = 6).
+    pub category: u32,
+    /// First frame of the sampled window.
+    pub start_frame: i32,
+    /// Last frame of the sampled window.
+    pub end_frame: i32,
+    /// Frames in the sampled window.
+    pub count: i32,
+    /// Mean stage time in milliseconds.
+    pub average: f32,
+    /// Standard deviation of the stage time.
+    pub std_dev: f32,
+    /// Minimum stage time in milliseconds.
+    pub min_val: f32,
+    /// Maximum stage time in milliseconds.
+    pub max_val: f32,
+}
+
+/// Encodes a CLIENTMETRIC message with pipeline stage samples.
+pub fn encode_client_metric(stages: &[ClientMetricStage]) -> Vec<u8> {
+    let mut payload = ProtoWriter::new();
+    for stage in stages {
+        let mut metric = ProtoWriter::new();
+        metric.uint32(1, stage.category);
+        metric.uint32(2, stage.start_frame as u32);
+        metric.uint32(3, stage.end_frame as u32);
+        metric.uint32(5, stage.count as u32);
+        metric.float(6, stage.average);
+        metric.float(7, stage.std_dev);
+        metric.float(8, stage.min_val);
+        metric.float(9, stage.max_val);
+        payload.message(1, &metric);
+    }
+    let mut inner = ProtoWriter::new();
+    inner.message(18, &payload);
+    let mut outer = ProtoWriter::new();
+    outer.uint32(1, PAYLOAD_CLIENT_METRIC);
+    outer.message(27, &inner);
+    outer.into_vec()
+}
+
+/// Encodes a SENKUSHA EchoCommand (chiaki senkusha.c).
+pub fn encode_senkusha_echo_command(enable: bool) -> Vec<u8> {
+    let mut echo = ProtoWriter::new();
+    echo.boolean(1, enable);
+    let mut inner = ProtoWriter::new();
+    inner.uint32(1, 0);
+    inner.message(2, &echo);
+    let mut outer = ProtoWriter::new();
+    outer.uint32(1, PAYLOAD_SENKUSHA);
+    outer.message(14, &inner);
+    outer.into_vec()
+}
+
+/// Encodes a SENKUSHA MtuCommand (chiaki senkusha.c).
+pub fn encode_senkusha_mtu_command(id: u32, mtu_req: u32, num: u32) -> Vec<u8> {
+    let mut mtu = ProtoWriter::new();
+    mtu.uint32(1, id);
+    mtu.uint32(2, mtu_req);
+    mtu.uint32(4, num);
+    let mut inner = ProtoWriter::new();
+    inner.uint32(1, 1);
+    inner.message(3, &mtu);
+    let mut outer = ProtoWriter::new();
+    outer.uint32(1, PAYLOAD_SENKUSHA);
+    outer.message(14, &inner);
+    outer.into_vec()
+}
+
+/// Encodes a SENKUSHA ClientMtuCommand (chiaki senkusha.c).
+pub fn encode_senkusha_client_mtu_command(
+    id: u32,
+    state: bool,
+    mtu_req: u32,
+    mtu_down: u32,
+) -> Vec<u8> {
+    let mut mtu = ProtoWriter::new();
+    mtu.uint32(1, id);
+    mtu.uint32(2, mtu_req);
+    mtu.boolean(3, state);
+    mtu.uint32(4, mtu_down);
+    let mut inner = ProtoWriter::new();
+    inner.uint32(1, 4);
+    inner.message(5, &mtu);
+    let mut outer = ProtoWriter::new();
+    outer.uint32(1, PAYLOAD_SENKUSHA);
+    outer.message(14, &inner);
+    outer.into_vec()
+}
+
+/// A SENKUSHA ClientMtuCommand from the console.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SenkushaClientMtuCommand {
+    /// Command id.
+    pub id: u32,
+    /// Whether the out test is active.
+    pub state: bool,
+    /// Requested MTU.
+    pub mtu_req: u32,
+    /// Downbound MTU.
+    pub mtu_down: u32,
+}
+
+/// Decodes a SENKUSHA ClientMtuCommand (chiaki senkusha.c state machine).
+pub fn decode_senkusha_client_mtu(datagram: &[u8]) -> Option<SenkushaClientMtuCommand> {
+    let payload = payload_of(datagram, PAYLOAD_SENKUSHA, 14)?;
+    let mut reader = ProtoReader::new(payload);
+    let mut command = None;
+    let mut client_mtu = None;
+    while let Some(field) = reader.next_field() {
+        if field.number == 1 && field.wire == 0 {
+            command = Some(field.varint as u32);
+        } else if field.number == 5 && field.wire == 2 {
+            let mut entry = ProtoReader::new(field.bytes);
+            let mut parsed = SenkushaClientMtuCommand::default();
+            while let Some(inner) = entry.next_field() {
+                match (inner.number, inner.wire) {
+                    (1, 0) => parsed.id = inner.varint as u32,
+                    (2, 0) => parsed.mtu_req = inner.varint as u32,
+                    (3, 0) => parsed.state = inner.varint != 0,
+                    (4, 0) => parsed.mtu_down = inner.varint as u32,
+                    _ => {}
+                }
+            }
+            client_mtu = Some(parsed);
+        }
+    }
+    if command == Some(4) {
+        client_mtu
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +527,7 @@ mod tests {
             }],
             audio_header: vec![],
             congestion_control_interval: 100,
+            ..Default::default()
         };
         let encoded = encode_stream_info(&info);
         let decoded = decode_stream_info(&encoded).expect("stream info");
@@ -327,6 +575,13 @@ mod tests {
         assert_eq!(decoded.ecdh_pub_key, vec![1, 2, 3]);
         assert_eq!(decoded.ecdh_sig, vec![4, 5]);
         assert!(decode_bang(&build(false)).is_none());
+    }
+
+    #[test]
+    fn fps_change_round_trips() {
+        assert_eq!(decode_fps_change(&encode_fps_change(60)), Some(60));
+        assert_eq!(decode_fps_change(&encode_fps_change(42)), Some(42));
+        assert_eq!(decode_fps_change(&[]), None);
     }
 
     #[test]

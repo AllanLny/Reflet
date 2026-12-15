@@ -95,15 +95,16 @@ mod tests {
             hdr: true,
         };
         let spec = build_launch_spec(&mode, 1200, 8, true, &[0xab; 16]);
-        assert!(spec.contains("\"width\":1920,\"height\":1080"));
-        assert!(spec.contains("\"maxFps\":60"));
-        assert!(spec.contains("\"bwKbpsSent\":50000"));
-        assert!(spec.contains("\"mtu\":1200"));
-        assert!(spec.contains("\"rtt\":8"));
-        assert!(spec.contains("\"dynamicRange\":\"HDR\""));
-        assert!(spec.contains("\"adaptiveStreamMode\": \"resize\""));
+        assert!(spec.contains(r#""width":1920,"height":1080"#));
+        assert!(spec.contains(r#""maxFps":60"#));
+        assert!(spec.contains(r#""bwKbpsSent":50000"#));
+        assert!(spec.contains(r#""mtu":1200"#));
+        assert!(spec.contains(r#""rtt":8"#));
+        assert!(spec.contains(r#""audioChannels":"5.1""#));
+        assert!(spec.contains(r#""adaptiveStreamMode": "resize""#));
+        assert!(spec.contains(r#""dynamicRange":"HDR""#));
         assert!(spec.contains(&format!(
-            "\"handshakeKey\":\"{}\"",
+            r#""handshakeKey":"{}""#,
             base64_encode(&[0xab; 16])
         )));
     }
@@ -119,7 +120,7 @@ mod tests {
         };
         let spec = build_launch_spec(&mode, 1000, 5, false, &[]);
         assert!(!spec.contains("adaptiveStreamMode"));
-        assert!(spec.contains("\"dynamicRange\":\"SDR\""));
+        assert!(spec.contains(r#""dynamicRange":"SDR""#));
         assert!(spec.starts_with('{') && spec.ends_with('}'));
     }
 }

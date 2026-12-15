@@ -13,7 +13,7 @@ use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
 /// Launch the desktop shell.
 pub fn launch() {
     let window = WindowBuilder::new()
-        .with_title("Reflet")
+        .with_title("REFLET")
         .with_inner_size(LogicalSize::new(1120.0, 760.0))
         .with_min_inner_size(LogicalSize::new(900.0, 640.0))
         .with_focused(true);

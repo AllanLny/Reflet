@@ -47,8 +47,9 @@ impl OpusDecoder {
         self.channels
     }
 
-    /// Decodes one packet into interleaved `f32` samples, replacing `out`.
-    /// Returns the number of samples per channel.
+    /// Decodes one packet into interleaved stereo `f32` samples, replacing
+    /// `out`. Returns the number of samples per channel. Mono streams are
+    /// duplicated so the output path always receives stereo pairs.
     pub fn decode_into(
         &mut self,
         packet: &[u8],
@@ -62,7 +63,15 @@ impl OpusDecoder {
                 "decoder wrote past its frame budget".into(),
             ));
         }
-        out.extend_from_slice(&self.scratch[..total]);
+        if self.channels == 1 {
+            out.reserve(samples * 2);
+            for sample in &self.scratch[..samples] {
+                out.push(*sample);
+                out.push(*sample);
+            }
+        } else {
+            out.extend_from_slice(&self.scratch[..total]);
+        }
         Ok(samples)
     }
 
@@ -134,6 +143,10 @@ mod tests {
         let mut decoder = OpusDecoder::new(&format).expect("create decoder");
         assert_eq!(decoder.channels(), 1);
         let pcm = decoder.decode(&PACKET).expect("decode packet");
-        assert_eq!(pcm.len(), 960);
+        assert_eq!(pcm.len(), 960 * 2);
+        let (pairs, _) = pcm.as_chunks::<2>();
+        for pair in pairs {
+            assert_eq!(pair[0], pair[1]);
+        }
     }
 }

@@ -1,20 +1,21 @@
-//! Prints the controller state so a pad can be checked without a stream.
-use reflet_media::input::GamepadInput;
+//! Local controller monitor.
+//!
+//! On macOS this uses the same dedicated IOHID service as the stream session.
+//! It prints only transitions, so an idle controller should remain at
+//! `buttons=0x0` with centered sticks.
 
+#[cfg(target_os = "macos")]
 fn main() {
-    let Some(mut input) = GamepadInput::new() else {
-        eprintln!("no gamepad backend available");
-        std::process::exit(1);
-    };
-    if let Some(name) = input.active_name() {
-        println!("input: {name}");
-    }
-    let mut last = reflet_core::feedback::ControllerState::default();
-    loop {
-        let state = input.poll();
-        if state != last {
+    use reflet_media::input::ControllerService;
+    use std::time::Duration;
+
+    let service = ControllerService::start().expect("IOHID service");
+    println!("active={:?}", service.active_name());
+    for _ in 0..300 {
+        for event in service.take_events() {
+            let state = event.state;
             println!(
-                "buttons=0x{:05x} left=({}, {}) right=({}, {}) l2={} r2={}",
+                "buttons={:#x} sticks=({},{})({},{}) triggers=({},{})",
                 state.buttons,
                 state.left_x,
                 state.left_y,
@@ -23,8 +24,35 @@ fn main() {
                 state.l2,
                 state.r2
             );
-            last = state;
         }
-        std::thread::sleep(std::time::Duration::from_millis(8));
+        std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    use reflet_media::input::GamepadInput;
+    use std::time::Duration;
+
+    let mut input = GamepadInput::new().expect("no controller backend");
+    println!("active={:?}", input.active_name());
+    let mut last = String::new();
+    for _ in 0..300 {
+        let state = input.poll();
+        let line = format!(
+            "buttons={:#x} sticks=({},{})({},{}) triggers=({},{})",
+            state.buttons,
+            state.left_x,
+            state.left_y,
+            state.right_x,
+            state.right_y,
+            state.l2,
+            state.r2
+        );
+        if line != last {
+            println!("{line}");
+            last = line;
+        }
+        std::thread::sleep(Duration::from_millis(16));
     }
 }

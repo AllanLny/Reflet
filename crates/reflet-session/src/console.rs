@@ -7,42 +7,64 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use reflet_core::audio_header::parse_audio_header;
+use reflet_core::audio_header::{parse_audio_header, AudioFormat};
+use reflet_core::audio_levels::AudioLevels;
 use reflet_core::crypto::{base64_decode, base64_encode, hex_decode};
 use reflet_core::ctrl::{
-    parse_session_id, CtrlChannel, CTRL_HEARTBEAT_REPLY, CTRL_HEARTBEAT_REQUEST, CTRL_LOGIN,
-    CTRL_LOGIN_PIN_REPLY, CTRL_LOGIN_PIN_REQUEST, CTRL_SESSION_ID,
+    parse_session_id, CtrlChannel, CTRL_CHALLENGE_REQUEST, CTRL_HEARTBEAT_REPLY,
+    CTRL_HEARTBEAT_REQUEST, CTRL_LOGIN, CTRL_LOGIN_PIN_REQUEST, CTRL_SESSION_ID,
 };
 use reflet_core::ecdh::Ecdh;
-use reflet_core::feedback::{self, ControllerState, HistoryEvent};
-use reflet_core::gkcrypt::GkCrypt;
+use reflet_core::fec;
+use reflet_core::feedback::{self, ControllerOutput, ControllerState};
+use reflet_core::gkcrypt::{GkCrypt, KeyState};
 use reflet_core::http::{parse_response_head, TcpClient};
 use reflet_core::launch_spec::{build_launch_spec, LaunchMode};
 use reflet_core::messages::{
-    decode_bang, decode_stream_info, encode_big, encode_controller_connection, encode_disconnect,
-    encode_type_only, BigMessage, PAYLOAD_STREAM_INFO_ACK,
+    decode_bang, decode_senkusha_client_mtu, decode_server_settings, decode_stream_info,
+    encode_big, encode_client_info, encode_client_metric, encode_controller_connection,
+    encode_disconnect, encode_periodic_timestamp, encode_senkusha_client_mtu_command,
+    encode_senkusha_echo_command, encode_senkusha_mtu_command, encode_stream_info,
+    encode_type_only, BigMessage, ClientInfoMessage, ClientMetricStage, ServerSettings, StreamInfo,
+    PAYLOAD_STREAM_INFO, PAYLOAD_STREAM_INFO_ACK,
 };
 use reflet_core::rpcrypt::RpCrypt;
+use reflet_core::stream_controls::{AudioCommand, InputControl, StreamControls};
+#[cfg(test)]
+use reflet_core::takion::AvPacket;
 use reflet_core::takion::{
-    decode_message_header, encode_message_header, parse_av_packet, AvPacket, ChunkType,
-    MessageHeader, PacketType, ARWND, COOKIE_SIZE, MESSAGE_HEADER_SIZE, STREAM_COUNT,
+    decode_message_header, encode_message_header, format_v7_av_ping, parse_av_packet,
+    parse_v7_av_ping_header, AvPingHeader, ChunkType, MessageHeader, PacketType, ARWND,
+    COOKIE_SIZE, MESSAGE_HEADER_SIZE, STREAM_COUNT,
 };
-use reflet_media::audio::AudioOutput;
-use reflet_media::hevc::HevcDecoder;
+#[cfg(target_os = "macos")]
+use reflet_media::input::ControllerService;
+#[cfg(not(target_os = "macos"))]
 use reflet_media::input::GamepadInput;
-use reflet_media::opus::OpusDecoder;
-use reflet_media::video::{VideoConfig, VideoDecoder};
+use reflet_media::video::{new_decoder, NullDecoder, VideoConfig, VideoDecoder};
 use reflet_stream_window::FrameSink;
 
-/// Controller state sends at this cadence even when nothing changes.
-const FEEDBACK_INTERVAL: Duration = Duration::from_millis(200);
-/// History retransmit schedule, in milliseconds.
-const HISTORY_TAIL_MS: [u64; 4] = [20, 50, 100, 200];
+use crate::audio_worker::{AudioPacket, AudioWorker};
+use crate::control_channel::{ControlMessage, ControlReassembler};
+use crate::feedback_thread::FeedbackUpstream;
+use crate::video_worker::{VideoSnapshot, VideoWorker};
 
+/// Chiaki's proactive ctrl HEARTBEAT_REP interval on the RUDP (PSN) path:
+/// the console's client-liveness watchdog counts on periodic replies, not
+/// only on answers to its own requests.
+const CTRL_HEARTBEAT_REP_INTERVAL: Duration = Duration::from_millis(4950);
+
+/// End a session when the console stops sending media for this long.
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Reported packet loss is clamped at this fraction (chiaki's default
+/// packet_loss_max): the console's controller thrashes on higher values.
+const PACKET_LOSS_MAX: f64 = 0.05;
 /// Console connection settings loaded from the existing configuration.
 #[derive(Clone, Debug)]
 pub struct ConsoleConfig {
@@ -62,8 +84,6 @@ pub struct ConsoleConfig {
     pub mtu: u32,
     /// Round-trip time sent in the launch spec.
     pub rtt_ms: u32,
-    /// Console PIN, when the console asks for one.
-    pub pin: String,
     /// Output volume.
     pub volume: u8,
     /// Output mute.
@@ -82,19 +102,18 @@ impl Default for ConsoleConfig {
                 width: 1920,
                 height: 1080,
                 fps: 60,
-                max_bitrate_kbps: 50_000,
-                hdr: true,
+                max_bitrate_kbps: 25_000,
+                hdr: false,
             },
             mtu: 1454,
             rtt_ms: 1,
-            pin: String::new(),
             volume: 80,
             muted: false,
         }
     }
 }
 
-/// Parses the legacy `config.conf` format.
+/// Parses the `config.conf` format.
 pub fn parse_console_config(text: &str) -> Result<ConsoleConfig, String> {
     let mut config = ConsoleConfig::default();
     let mut pairs = BTreeMap::new();
@@ -133,14 +152,14 @@ pub fn parse_console_config(text: &str) -> Result<ConsoleConfig, String> {
     Ok(config)
 }
 
-/// Existing legacy configuration file, when present.
-pub fn legacy_config_path() -> Option<std::path::PathBuf> {
+/// Existing configuration file, when present.
+pub fn config_path() -> Option<std::path::PathBuf> {
     config_paths().into_iter().find(|path| path.exists())
 }
 
-/// Reads one key from the legacy configuration.
-pub fn legacy_config_value(key: &str) -> Option<String> {
-    let text = fs::read_to_string(legacy_config_path()?).ok()?;
+/// Reads one key from the configuration.
+pub fn config_value(key: &str) -> Option<String> {
+    let text = fs::read_to_string(config_path()?).ok()?;
     for line in text.lines() {
         if let Some((name, value)) = line.split_once('=') {
             if name.trim() == key {
@@ -151,9 +170,9 @@ pub fn legacy_config_value(key: &str) -> Option<String> {
     None
 }
 
-/// Updates one key in the legacy configuration, keeping a `.bak` copy and 0600.
-pub fn update_legacy_config_value(key: &str, value: &str) -> Result<(), String> {
-    let path = legacy_config_path().ok_or_else(|| "no legacy configuration".to_string())?;
+/// Updates one key in the configuration, keeping a `.bak` copy and 0600.
+pub fn update_config_value(key: &str, value: &str) -> Result<(), String> {
+    let path = config_path().ok_or_else(|| "no configuration file".to_string())?;
     let text = fs::read_to_string(&path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let backup = path.with_extension("conf.bak");
@@ -191,12 +210,8 @@ fn config_paths() -> Vec<std::path::PathBuf> {
     if let Some(path) = std::env::var_os("REFLET_CONSOLE_CONFIG") {
         paths.push(std::path::PathBuf::from(path));
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = std::path::PathBuf::from(home);
-        paths.push(home.join("Library/Application Support/reflet/config.conf"));
-        paths.push(home.join("Library/Application Support/asobou/config.conf"));
-    }
     if let Some(data) = crate::paths::data_dir() {
+        paths.push(data.join("config.conf"));
         paths.push(data.join("console.conf"));
     }
     paths
@@ -220,9 +235,6 @@ pub fn load_console_config() -> Result<ConsoleConfig, String> {
     }
     if let Ok(value) = std::env::var("REFLET_RP_KEY") {
         config.rp_key = hex_decode(&value);
-    }
-    if let Ok(value) = std::env::var("REFLET_PIN") {
-        config.pin = value;
     }
     if let Ok(value) = std::env::var("REFLET_VOLUME") {
         config.volume = value.parse().unwrap_or(80).min(100);
@@ -258,6 +270,19 @@ fn init_request(config: &ConsoleConfig) -> String {
         config.host,
         config.control_port,
         reflet_core::crypto::hex_encode(&config.regist_key),
+    )
+}
+
+fn init_request_psn(config: &ConsoleConfig) -> String {
+    let mut key_size = config.regist_key.len();
+    if let Some(position) = config.regist_key.iter().position(|byte| *byte == 0) {
+        key_size = position;
+    }
+    format!(
+        "GET /sie/ps5/rp/sess/init HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: remoteplay Windows\r\nConnection: close\r\nContent-Length: 0\r\nRP-Registkey: {}\r\nRp-Version: 1.0\r\n\r\n",
+        config.host,
+        config.control_port,
+        reflet_core::crypto::hex_encode(&config.regist_key[..key_size]),
     )
 }
 
@@ -319,43 +344,499 @@ fn be16(data: &[u8]) -> u16 {
     u16::from_be_bytes([data[0], data[1]])
 }
 
-/// Assembles source units into one HEVC access unit.
+fn parse_fake_input(value: &str) -> Option<(u64, Option<u64>)> {
+    let (press, release) = value.split_once(':')?;
+    let press = press.parse().ok()?;
+    let release = if release.is_empty() {
+        None
+    } else {
+        Some(release.parse().ok()?)
+    };
+    Some((press, release))
+}
+
+/// Returns true when the access unit contains an HEVC IRAP picture
+/// (BLA/CRA/IDR), which is a safe restart point after a lost frame.
+fn is_hevc_keyframe(data: &[u8]) -> bool {
+    let mut index = 0;
+    while index + 3 <= data.len() {
+        let start = if index + 4 <= data.len() && data[index..index + 4] == [0, 0, 0, 1] {
+            index + 4
+        } else if data[index..index + 3] == [0, 0, 1] {
+            index + 3
+        } else {
+            index += 1;
+            continue;
+        };
+        let Some(first) = data.get(start) else {
+            return false;
+        };
+        let nal_type = (first >> 1) & 0x3f;
+        if (16..=21).contains(&nal_type) {
+            return true;
+        }
+        index = start;
+    }
+    false
+}
+
+/// One video packet held while waiting for an earlier sequence number.
+struct PendingVideoPacket {
+    frame_index: u16,
+    unit_index: u16,
+    units_in_frame_total: u16,
+    units_in_frame_fec: u16,
+    payload: Vec<u8>,
+}
+
+/// One completed access unit and the FEC facts for diagnostics.
+struct AssembledFrame {
+    data: Vec<u8>,
+    recovered: bool,
+    is_keyframe: bool,
+    units_received: u16,
+    units_expected: u16,
+}
+
+/// Session-side view of the platform input backend.
+enum SessionInput {
+    #[cfg(target_os = "macos")]
+    Controller(ControllerService),
+    #[cfg(not(target_os = "macos"))]
+    Gilrs(GamepadInput),
+}
+
+impl SessionInput {
+    fn new(input_control: Option<InputControl>) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            match ControllerService::start_with(input_control) {
+                Ok(service) => Some(Self::Controller(service)),
+                Err(error) => {
+                    eprintln!("console: IOHID service unavailable: {error}");
+                    None
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = input_control;
+            GamepadInput::new().map(Self::Gilrs)
+        }
+    }
+
+    fn active_name(&self) -> Option<String> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Controller(service) => service.active_name(),
+            #[cfg(not(target_os = "macos"))]
+            Self::Gilrs(pad) => pad.active_name(),
+        }
+    }
+
+    /// Number of valid input reports received since the service started.
+    fn report_count(&self) -> u64 {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Controller(service) => service.report_count(),
+            #[cfg(not(target_os = "macos"))]
+            Self::Gilrs(_) => 0,
+        }
+    }
+
+    /// Number of input reports ignored because they came from a non-active
+    /// interface of the controller.
+    fn ignored_report_count(&self) -> u64 {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Controller(service) => service.ignored_report_count(),
+            #[cfg(not(target_os = "macos"))]
+            Self::Gilrs(_) => 0,
+        }
+    }
+
+    fn apply_output(&mut self, event: ControllerOutput) {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Controller(service) => service.apply_output(event),
+            #[cfg(not(target_os = "macos"))]
+            Self::Gilrs(pad) => pad.apply_output(event),
+        }
+    }
+
+    fn take_states(&mut self) -> Vec<ControllerState> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Controller(service) => service
+                .take_events()
+                .into_iter()
+                .map(|event| event.state)
+                .collect(),
+            #[cfg(not(target_os = "macos"))]
+            Self::Gilrs(pad) => vec![pad.poll()],
+        }
+    }
+}
+
+/// Assembles source and parity units into one HEVC access unit.
+///
+/// Mirrors chiaki-ng's frame processor: every unit is stored at a 16-byte
+/// aligned stride, parity units are accepted after the sources, and missing
+/// source units are reconstructed with FEC before the frame is flushed.
 #[derive(Default)]
 struct FrameAssembler {
     frame_index: u16,
-    units: Vec<Option<Vec<u8>>>,
+    sources: usize,
+    parity: usize,
+    unit_size: usize,
+    stride: usize,
+    buffer: Vec<u8>,
+    unit_sizes: Vec<usize>,
+    total_units: u16,
+    received: u16,
+    last_completed: Option<u16>,
     active: bool,
+    failed: bool,
 }
 
 impl FrameAssembler {
-    fn push(&mut self, packet: &AvPacket<'_>, payload: &[u8]) -> Option<Vec<u8>> {
-        if packet.units_in_frame_total < packet.units_in_frame_fec {
+    fn reset(&mut self) {
+        self.sources = 0;
+        self.parity = 0;
+        self.unit_size = 0;
+        self.stride = 0;
+        self.buffer.clear();
+        self.unit_sizes.clear();
+        self.total_units = 0;
+        self.received = 0;
+        self.active = false;
+    }
+
+    fn take_failed(&mut self) -> bool {
+        let failed = self.failed;
+        self.failed = false;
+        failed
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, packet: &AvPacket<'_>, payload: &[u8]) -> Option<AssembledFrame> {
+        self.push_unit(
+            packet.frame_index,
+            packet.unit_index,
+            packet.units_in_frame_total,
+            packet.units_in_frame_fec,
+            payload,
+        )
+    }
+
+    fn push_unit(
+        &mut self,
+        frame_index: u16,
+        unit_index: u16,
+        units_in_frame_total: u16,
+        units_in_frame_fec: u16,
+        payload: &[u8],
+    ) -> Option<AssembledFrame> {
+        if units_in_frame_total < units_in_frame_fec {
+            self.reset();
             return None;
         }
-        let sources = (packet.units_in_frame_total - packet.units_in_frame_fec) as usize;
-        if sources == 0 {
+        let sources = (units_in_frame_total - units_in_frame_fec) as usize;
+        if sources == 0 || payload.is_empty() {
+            self.reset();
             return None;
         }
-        if !self.active || self.frame_index != packet.frame_index {
-            self.frame_index = packet.frame_index;
-            self.units = vec![None; sources];
+        if self
+            .last_completed
+            .is_some_and(|last| !Self::frame_after(frame_index, last))
+        {
+            return None;
+        }
+
+        if !self.active || self.frame_index != frame_index {
+            self.reset();
+            self.frame_index = frame_index;
+            self.sources = sources;
+            self.parity = usize::from(units_in_frame_fec.max(1));
+            self.total_units = units_in_frame_total;
+            let padding = if (unit_index as usize) < self.sources && payload.len() >= 2 {
+                usize::from(be16(payload))
+            } else {
+                0
+            };
+            self.unit_size = payload.len() + padding;
+            if self.unit_size == 0 {
+                self.reset();
+                return None;
+            }
+            self.stride = (self.unit_size + 15) & !15;
+            self.buffer = vec![0_u8; self.stride * (self.sources + self.parity)];
+            self.unit_sizes = vec![0_usize; self.sources + self.parity];
             self.active = true;
         }
-        if packet.unit_index as usize >= self.units.len() || payload.len() < 2 {
-            self.active = false;
+
+        let index = unit_index as usize;
+        if index >= self.sources + self.parity {
+            self.reset();
             return None;
         }
-        self.units[packet.unit_index as usize] = Some(payload[2..].to_vec());
-        if self.units.iter().all(Option::is_some) {
-            let mut frame = Vec::new();
-            for unit in self.units.drain(..) {
-                frame.extend(unit.expect("checked above"));
-            }
-            self.active = false;
-            return Some(frame);
+        if payload.len() > self.unit_size || self.unit_sizes[index] != 0 {
+            return None;
         }
-        None
+        let offset = self.stride * index;
+        self.buffer[offset..offset + payload.len()].copy_from_slice(payload);
+        self.unit_sizes[index] = payload.len();
+        self.received += 1;
+
+        let all_sources = self.unit_sizes[..self.sources]
+            .iter()
+            .all(|size| *size != 0);
+        let last = index + 1 == usize::from(self.total_units);
+        if !all_sources && !last {
+            return None;
+        }
+        if all_sources {
+            self.assemble(false)
+        } else {
+            self.try_fec()
+        }
     }
+
+    fn try_fec(&mut self) -> Option<AssembledFrame> {
+        let erasures: Vec<usize> = self
+            .unit_sizes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, size)| (*size == 0).then_some(index))
+            .collect();
+        if erasures.len() > self.parity
+            || fec::decode(
+                &mut self.buffer,
+                self.unit_size,
+                self.stride,
+                self.sources,
+                self.parity,
+                &erasures,
+            )
+            .is_err()
+        {
+            self.failed = true;
+            self.reset();
+            return None;
+        }
+
+        for index in 0..self.sources {
+            if self.unit_sizes[index] != 0 {
+                continue;
+            }
+            let offset = self.stride * index;
+            let padding = usize::from(be16(&self.buffer[offset..]));
+            if padding >= self.unit_size {
+                self.failed = true;
+                self.reset();
+                return None;
+            }
+            self.unit_sizes[index] = self.unit_size - padding;
+        }
+        self.assemble(true)
+    }
+
+    fn assemble(&mut self, recovered: bool) -> Option<AssembledFrame> {
+        let mut data = Vec::new();
+        for index in 0..self.sources {
+            let size = self.unit_sizes[index];
+            if size < 2 {
+                self.failed = true;
+                self.reset();
+                return None;
+            }
+            let begin = self.stride * index + 2;
+            let end = begin + (size - 2);
+            if end > self.buffer.len() {
+                self.failed = true;
+                self.reset();
+                return None;
+            }
+            data.extend_from_slice(&self.buffer[begin..end]);
+        }
+        let frame_index = self.frame_index;
+        let is_keyframe = is_hevc_keyframe(&data);
+        let frame = AssembledFrame {
+            data,
+            recovered,
+            is_keyframe,
+            units_received: self.received,
+            units_expected: self.total_units,
+        };
+        self.last_completed = Some(frame_index);
+        self.reset();
+        Some(frame)
+    }
+
+    fn frame_after(candidate: u16, reference: u16) -> bool {
+        (candidate.wrapping_sub(reference) as i16) > 0
+    }
+}
+
+/// Unacknowledged Takion data packet kept for retransmission. The datagram
+/// is rebuilt with a fresh key position on every resend: the console ignores
+/// byte-identical dupes whose key position is already behind its receive
+/// window, so identical retransmission can never fill a lost gap.
+struct PendingTakionPacket {
+    seq: u32,
+    channel: u16,
+    data: Vec<u8>,
+    first: bool,
+    last: bool,
+    tries: u64,
+    last_send: Instant,
+}
+
+/// Reliable Takion data send buffer. Every data packet is re-encrypted with a
+/// fresh key position and retransmitted until the console's cumulative
+/// DATA_ACK passes its sequence. The resend interval backs off from 200 ms to
+/// 1 s after 5 tries.
+struct TakionSendBuffer {
+    packets: Vec<PendingTakionPacket>,
+}
+
+impl TakionSendBuffer {
+    const CAPACITY: usize = 1024;
+    const RESEND_TIMEOUT_FAST: Duration = Duration::from_millis(200);
+    const RESEND_TIMEOUT_SLOW: Duration = Duration::from_millis(1000);
+    const FAST_TRIES: u64 = 5;
+    const MAX_TRIES: u64 = 150;
+
+    fn new() -> Self {
+        Self {
+            packets: Vec::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        seq: u32,
+        channel: u16,
+        data: Vec<u8>,
+        first: bool,
+        last: bool,
+    ) -> Result<(), String> {
+        if self.packets.len() >= Self::CAPACITY {
+            return Err("Takion send buffer overflow".into());
+        }
+        if self.packets.iter().any(|packet| packet.seq == seq) {
+            return Err("duplicate Takion seq in send buffer".into());
+        }
+        self.packets.push(PendingTakionPacket {
+            seq,
+            channel,
+            data,
+            first,
+            last,
+            tries: 0,
+            last_send: Instant::now(),
+        });
+        Ok(())
+    }
+
+    fn ack(&mut self, cumulative: u32) {
+        self.packets
+            .retain(|packet| !(packet.seq == cumulative || seq_num_32_lt(packet.seq, cumulative)));
+    }
+
+    /// Retransmits timed-out packets. Chiaki gives up after MAX_TRIES by
+    /// acking the packet away.
+    fn service(&mut self, now: Instant, trace: bool, send: ResendFn) -> Result<(), String> {
+        for packet in &mut self.packets {
+            let timeout = if packet.tries < Self::FAST_TRIES {
+                Self::RESEND_TIMEOUT_FAST
+            } else {
+                Self::RESEND_TIMEOUT_SLOW
+            };
+            if now.duration_since(packet.last_send) < timeout {
+                continue;
+            }
+            if packet.tries >= Self::MAX_TRIES {
+                if trace {
+                    eprintln!(
+                        "takion: send buffer giving up on seq {} after {} tries",
+                        packet.seq, packet.tries
+                    );
+                }
+                packet.tries = u64::MAX;
+                continue;
+            }
+            if trace {
+                eprintln!(
+                    "takion: send buffer resend seq {} tries {}",
+                    packet.seq, packet.tries
+                );
+            }
+            send(
+                packet.seq,
+                packet.channel,
+                &packet.data,
+                packet.first,
+                packet.last,
+            )?;
+            packet.last_send = now;
+            packet.tries += 1;
+        }
+        self.packets.retain(|packet| packet.tries < u64::MAX);
+        Ok(())
+    }
+}
+
+/// Callback used by the send buffer to retransmit one packet.
+type ResendFn<'a> = &'a mut dyn FnMut(u32, u16, &[u8], bool, bool) -> Result<(), String>;
+
+/// Encrypts and frames Takion DATA packets; each call consumes a fresh key
+/// position, which is what makes a retransmission a new packet on the wire.
+struct DataSender<'a> {
+    tag: u32,
+    crypt: Option<&'a GkCrypt>,
+    key_pos_local: &'a AtomicU64,
+}
+
+impl DataSender<'_> {
+    fn build(&self, seq: u32, channel: u16, data: &[u8], first: bool, last: bool) -> Vec<u8> {
+        let mut key_pos = 0;
+        if self.crypt.is_some() {
+            let advance = data.len() + data.len() % 16;
+            key_pos = self
+                .key_pos_local
+                .fetch_add(advance as u64, Ordering::Relaxed);
+        }
+        let prefix = if first { 9 } else { 8 };
+        let header = MessageHeader {
+            tag: self.tag,
+            key_pos_low: key_pos as u32,
+            chunk_type: ChunkType::Data,
+            chunk_flags: if last { 1 } else { 0 },
+            payload_size: (prefix + data.len()) as u16,
+        };
+        let mut datagram = vec![PacketType::Control as u8];
+        datagram.extend(encode_message_header(&header));
+        datagram.extend(seq.to_be_bytes());
+        datagram.extend(channel.to_be_bytes());
+        datagram.extend(0_u16.to_be_bytes());
+        if first {
+            datagram.push(0);
+        }
+        datagram.extend(data);
+        if let Some(crypt) = self.crypt {
+            let mut hashed = datagram.clone();
+            hashed[9..13].fill(0);
+            let mac = crypt.gmac(key_pos, &hashed);
+            datagram[5..9].copy_from_slice(&mac);
+        }
+        datagram
+    }
+}
+
+/// Wraparound-aware 32-bit sequence comparison (chiaki chiaki_seq_num_32_lt).
+fn seq_num_32_lt(a: u32, b: u32) -> bool {
+    (a as i32).wrapping_sub(b as i32) < 0
 }
 
 /// Connected console session.
@@ -363,26 +844,68 @@ pub struct ConsoleSession {
     config: ConsoleConfig,
     rpcrypt: RpCrypt,
     session_id: String,
-    udp: UdpSocket,
+    udp: Arc<UdpSocket>,
+    ctrl: Option<Box<dyn reflet_core::ctrl::CtrlLink>>,
+    psn_guard: Option<reflet_psn::psn_session::PsnSessionGuard>,
+    /// Stop flag of the PSN push WebSocket pump.
+    push_stop: Arc<AtomicBool>,
+    /// Pump thread keeping the PSN push WebSocket alive.
+    push_pump: Option<JoinHandle<()>>,
     tag_local: u32,
     tag_remote: u32,
     seq_local: u32,
-    local_crypt: Option<GkCrypt>,
+    local_crypt: Option<Arc<GkCrypt>>,
     remote_crypt: Option<GkCrypt>,
-    key_pos_local: u64,
+    remote_key_state: KeyState,
+    gmac_buf: Vec<u8>,
+    invalid_packets: u64,
+    verify_gmac: bool,
+    congestion_sent: u64,
+    key_pos_local: Arc<AtomicU64>,
     fragments: BTreeMap<u32, Vec<u8>>,
-    video: HevcDecoder,
-    audio: Option<OpusDecoder>,
-    audio_slots: BTreeMap<u16, Vec<u8>>,
-    audio_next: u16,
-    audio_started: bool,
-    audio_stall: u8,
+    fragment_last: Option<u32>,
+    control: ControlReassembler,
+    control_rx: u64,
+    control_acked: u64,
+    takion_send_buffer: TakionSendBuffer,
+    last_takion_resend: Instant,
+    /// Video statistics of the current second, taken once for the client
+    /// metrics and the trace line.
+    last_video_delta: VideoSnapshot,
+    /// Window-driven controls (on-screen PS, audio device, controller pick).
+    controls: Option<Arc<StreamControls>>,
+    /// Audio device commands queued by the window.
+    audio_commands: Option<mpsc::Receiver<AudioCommand>>,
+    /// On-screen buttons held in the previous loop pass.
+    virtual_prev: u32,
+    metric_frame_base: u64,
+    host_heartbeat_last: Instant,
+    heartbeat_reply_pending: bool,
+    last_client_heartbeat: Instant,
+    /// Last proactive ctrl HEARTBEAT_REP (chiaki RUDP keepalive).
+    last_ctrl_rep: Instant,
+    /// Session key echoed by the console in BANG (Sony CLIENTINFO handshake).
+    bang_session_key: String,
+    /// Server settings advertised by the console (SERVERSETTINGS).
+    server_settings: Option<ServerSettings>,
+    /// Last proactive PERIODICTIMESTAMP (Sony Remote Play app cadence).
+    last_periodic_ts: Instant,
+    video: Box<dyn VideoDecoder>,
+    audio_format: Option<AudioFormat>,
+    audio_worker: Option<AudioWorker>,
     assembler: FrameAssembler,
+    video_reorder: BTreeMap<u16, PendingVideoPacket>,
+    video_reorder_next: Option<u16>,
+    video_reorder_since: Instant,
+    /// Last frame index handed to the assembler (frame-level loss tracking).
+    video_frame_last: Option<u16>,
     sink: FrameSink,
-    state_seq: u16,
-    history: VecDeque<HistoryEvent>,
-    history_seq: u16,
-    history_last: Option<(u16, u8, Vec<u8>, Instant, usize)>,
+    video_worker: Option<VideoWorker>,
+    video_pts_us: u64,
+    feedback: Option<FeedbackUpstream>,
+    output_events: VecDeque<ControllerOutput>,
+    last_idr_request: Option<Instant>,
+    last_packet: Instant,
     handshake_key: Vec<u8>,
     ecdh: Ecdh,
     remote_disconnected: bool,
@@ -390,9 +913,16 @@ pub struct ConsoleSession {
     packets: u64,
     video_units: u64,
     assembled: u64,
-    decoded: u64,
     audio_packets: u64,
-    decode_micros: u64,
+    fec_recovered: u64,
+    frames_lost: u64,
+    stats_received: u32,
+    stats_lost: u32,
+    last_video_packet: Option<u16>,
+    last_audio_packet: Option<u16>,
+    congestion_at: Instant,
+    quality_target_bitrate: u32,
+    quality_loss: u64,
     first_frame_logged: bool,
 }
 
@@ -449,12 +979,13 @@ impl ConsoleSession {
         ctrl.set_send_counter(counter);
         ctrl.set_recv_counter(0);
         eprintln!("console: CTRL HTTP 200, logging in");
-        let session_id = ctrl_login(&mut ctrl, &config)?;
+        let session_id = ctrl_login(&mut ctrl)?;
         eprintln!("console: session id={session_id}");
 
         let udp = bind_media_socket(&config.host, config.media_port)?;
         udp.set_read_timeout(Some(Duration::from_millis(10)))
             .map_err(|error| format!("cannot configure UDP timeout: {error}"))?;
+        let udp = Arc::new(udp);
 
         let tag_local = (be32(&random_bytes(4)?) & 0x7fff_ffff) | 1;
         let seq_local = be32(&random_bytes(4)?) & 0x7fff_ffff;
@@ -463,25 +994,55 @@ impl ConsoleSession {
             rpcrypt,
             session_id,
             udp,
+            ctrl: Some(Box::new(ctrl)),
+            psn_guard: None,
+            push_stop: Arc::new(AtomicBool::new(false)),
+            push_pump: None,
             tag_local,
             tag_remote: 0,
             seq_local,
             local_crypt: None,
             remote_crypt: None,
-            key_pos_local: 0,
+            remote_key_state: KeyState::default(),
+            gmac_buf: Vec::new(),
+            invalid_packets: 0,
+            verify_gmac: std::env::var_os("REFLET_VERIFY_GMAC").is_some(),
+            congestion_sent: 0,
+            key_pos_local: Arc::new(AtomicU64::new(0)),
             fragments: BTreeMap::new(),
-            video: HevcDecoder::new(),
-            audio: None,
-            audio_slots: BTreeMap::new(),
-            audio_next: 0,
-            audio_started: false,
-            audio_stall: 0,
+            fragment_last: None,
+            control: ControlReassembler::default(),
+            control_rx: 0,
+            control_acked: 0,
+            takion_send_buffer: TakionSendBuffer::new(),
+            last_takion_resend: Instant::now(),
+            last_video_delta: VideoSnapshot::default(),
+            controls: None,
+            audio_commands: None,
+            virtual_prev: 0,
+            metric_frame_base: 0,
+            host_heartbeat_last: Instant::now(),
+            heartbeat_reply_pending: false,
+            last_client_heartbeat: Instant::now(),
+            last_ctrl_rep: Instant::now(),
+            bang_session_key: String::new(),
+            server_settings: None,
+            last_periodic_ts: Instant::now(),
+            video: new_decoder(),
+            audio_format: None,
+            audio_worker: None,
             assembler: FrameAssembler::default(),
+            video_reorder: BTreeMap::new(),
+            video_reorder_next: None,
+            video_reorder_since: Instant::now(),
+            video_frame_last: None,
             sink,
-            state_seq: 0,
-            history: VecDeque::new(),
-            history_seq: 0,
-            history_last: None,
+            video_worker: None,
+            video_pts_us: 0,
+            feedback: None,
+            output_events: VecDeque::new(),
+            last_idr_request: None,
+            last_packet: Instant::now(),
             handshake_key: random_bytes(16)?,
             ecdh: Ecdh::generate().map_err(|error| format!("ECDH failed: {error:?}"))?,
             remote_disconnected: false,
@@ -489,13 +1050,535 @@ impl ConsoleSession {
             packets: 0,
             video_units: 0,
             assembled: 0,
-            decoded: 0,
             audio_packets: 0,
-            decode_micros: 0,
+            fec_recovered: 0,
+            frames_lost: 0,
+            stats_received: 0,
+            stats_lost: 0,
+            last_video_packet: None,
+            last_audio_packet: None,
+            congestion_at: Instant::now(),
+            quality_target_bitrate: 0,
+            quality_loss: 0,
             first_frame_logged: false,
         };
         session.handshake()?;
         Ok(session)
+    }
+
+    fn start_takion_session(&mut self) {
+        let mut tag = [0_u8; 4];
+        let _ = getrandom::fill(&mut tag);
+        self.tag_local = (be32(&tag) & 0x7fff_ffff) | 1;
+        let mut seq = [0_u8; 4];
+        let _ = getrandom::fill(&mut seq);
+        self.seq_local = be32(&seq) & 0x7fff_ffff;
+        self.tag_remote = 0;
+        self.control.reset();
+        self.takion_send_buffer = TakionSendBuffer::new();
+    }
+
+    fn negotiate_takion_version(&mut self) -> Result<(), String> {
+        // PS5 stream sessions negotiate version 12 (chiaki: protocol_version =
+        // target is PS5 ? 12 : 9). The v9 path is the PS4-era session
+        // whose watchdog rejects v12-shaped feedback (0x1c bytes).
+        let request = reflet_core::messages::encode_takion_protocol_request(&[12]);
+        self.send_data(1, &request, true, true)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match self.recv_data_message(0xffff, true) {
+                Ok(payload) => {
+                    if let Some(version) =
+                        reflet_core::messages::decode_takion_protocol_ack(&payload)
+                    {
+                        eprintln!("console: Takion version={version}");
+                        return Ok(());
+                    }
+                }
+                Err(error) if error.contains("timed out") => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err("Takion protocol ack timed out".into())
+    }
+
+    /// Runs the senkusha negotiation on the current crypt-off Takion session
+    /// (chiaki senkusha.c): BIG/BANG, echo RTT test, MTU in/out tests and the
+    /// session disconnect, before the stream connection starts.
+    fn run_senkusha(&mut self) -> Result<(), String> {
+        static SENKUSHA_BIG: [u8; 12] = [
+            0x08, 0x00, 0x12, 0x08, 0x08, 0x09, 0x12, 0x00, 0x1a, 0x00, 0x22, 0x00,
+        ];
+        eprintln!("senkusha: BIG");
+        self.send_data(1, &SENKUSHA_BIG, true, true)?;
+        self.read_bang(false)?;
+
+        let expect = Duration::from_secs(5);
+        let seq = self.seq_local;
+        eprintln!("senkusha: echo on");
+        self.send_data(8, &encode_senkusha_echo_command(true), true, true)?;
+        self.wait_senkusha_data_ack(seq, expect)?;
+
+        let mut rtt_acc = 0_u64;
+        let mut pongs = 0_u64;
+        for ping_index in 0..10_u16 {
+            let tag = self.senkusha_random_tag()?;
+            let packet = format_v7_av_ping(0, ping_index, tag, 0x224);
+            let start = Instant::now();
+            self.udp
+                .send(&packet)
+                .map_err(|error| format!("senkusha ping send failed: {error}"))?;
+            if self
+                .wait_senkusha_pong(tag, 0, ping_index, Duration::from_millis(1000))?
+                .is_some()
+            {
+                rtt_acc += start.elapsed().as_micros() as u64;
+                pongs += 1;
+            }
+        }
+        if pongs == 0 {
+            return Err("senkusha: no pong received".into());
+        }
+        let rtt_us = rtt_acc / pongs;
+        eprintln!("senkusha: rtt {rtt_us} us");
+
+        let seq = self.seq_local;
+        self.send_data(8, &encode_senkusha_echo_command(false), true, true)?;
+        self.wait_senkusha_data_ack(seq, expect)?;
+
+        let mtu_timeout = ((rtt_us * 5) / 1000).clamp(5, 500);
+        let mtu_in = self.senkusha_mtu_in_test(mtu_timeout)?;
+        eprintln!("senkusha: mtu_in {mtu_in}");
+        let mtu_out = self.senkusha_mtu_out_test(mtu_in, mtu_timeout)?;
+        eprintln!("senkusha: mtu_out {mtu_out}");
+
+        eprintln!("senkusha: disconnecting");
+        self.send_data(1, &encode_disconnect("Client Disconnecting"), true, true)?;
+        Ok(())
+    }
+
+    fn senkusha_random_tag(&self) -> Result<u32, String> {
+        let bytes = random_bytes(4)?;
+        Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// Waits for the Takion DATA_ACK of one of our senkusha messages.
+    fn wait_senkusha_data_ack(&mut self, seq: u32, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(datagram) = self.recv_datagram(left)? else {
+                return Err("senkusha: data ack timed out".into());
+            };
+            if datagram.len() < 1 + MESSAGE_HEADER_SIZE + 4 {
+                continue;
+            }
+            if datagram[0] & 0x0f != PacketType::Control as u8 {
+                continue;
+            }
+            let Some(header) = decode_message_header(&datagram[1..]) else {
+                continue;
+            };
+            if header.chunk_type != ChunkType::DataAck {
+                continue;
+            }
+            let acked = be32(&datagram[1 + MESSAGE_HEADER_SIZE..]);
+            if acked == seq {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Waits for the console to echo one senkusha ping back.
+    fn wait_senkusha_pong(
+        &mut self,
+        tag: u32,
+        frame_index: u16,
+        unit_index: u16,
+        timeout: Duration,
+    ) -> Result<Option<AvPingHeader>, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(datagram) = self.recv_datagram(left)? else {
+                return Ok(None);
+            };
+            let Some(header) = parse_v7_av_ping_header(&datagram) else {
+                continue;
+            };
+            if !header.is_video
+                && header.frame_index == frame_index
+                && header.unit_index == unit_index
+                && header.tag == tag
+            {
+                return Ok(Some(header));
+            }
+        }
+    }
+
+    /// Waits for an echoed video packet carrying the given frame index (the
+    /// MTU in test response).
+    fn wait_senkusha_video_frame(
+        &mut self,
+        frame_index: u16,
+        timeout: Duration,
+    ) -> Result<bool, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(datagram) = self.recv_datagram(left)? else {
+                return Ok(false);
+            };
+            let Some(header) = parse_v7_av_ping_header(&datagram) else {
+                continue;
+            };
+            if header.is_video && header.frame_index == frame_index {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// Reads one complete senkusha protobuf message (single Data fragment).
+    fn recv_senkusha_message(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(datagram) = self.recv_datagram(left)? else {
+                return Ok(None);
+            };
+            if datagram.len() < 1 + MESSAGE_HEADER_SIZE + 9 {
+                continue;
+            }
+            if datagram[0] & 0x0f != PacketType::Control as u8 {
+                continue;
+            }
+            let Some(header) = decode_message_header(&datagram[1..]) else {
+                continue;
+            };
+            if header.chunk_type != ChunkType::Data {
+                continue;
+            }
+            let payload = &datagram[1 + MESSAGE_HEADER_SIZE..];
+            if payload.len() < 9 {
+                continue;
+            }
+            return Ok(Some(payload[9..].to_vec()));
+        }
+    }
+
+    /// Binary MTU search of the inbound path (chiaki senkusha_run_mtu_in_test).
+    fn senkusha_mtu_in_test(&mut self, timeout_ms: u64) -> Result<u32, String> {
+        let mut min = 576_u32;
+        let mut max = 1454_u32;
+        let mut cur = max;
+        let mut request_id = 0_u32;
+        while (max - min) > 1 {
+            let mut success = false;
+            for _attempt in 0..3 {
+                request_id += 1;
+                let id = request_id;
+                self.send_data(8, &encode_senkusha_mtu_command(id, cur, 1), true, true)?;
+                if self.wait_senkusha_video_frame(id as u16, Duration::from_millis(timeout_ms))? {
+                    success = true;
+                    break;
+                }
+            }
+            if success {
+                min = cur;
+            } else {
+                max = cur;
+            }
+            cur = min + (max - min) / 2;
+        }
+        Ok(min)
+    }
+
+    /// Binary MTU search of the outbound path (chiaki senkusha_run_mtu_out_test).
+    fn senkusha_mtu_out_test(&mut self, mtu_in: u32, timeout_ms: u64) -> Result<u32, String> {
+        self.send_data(
+            8,
+            &encode_senkusha_client_mtu_command(1, true, mtu_in, mtu_in),
+            true,
+            true,
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut console_seen = false;
+        while Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let Some(message) = self.recv_senkusha_message(left)? {
+                if let Some(command) = decode_senkusha_client_mtu(&message) {
+                    if command.id == 1 {
+                        console_seen = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !console_seen {
+            return Err("senkusha: client MTU command timeout".into());
+        }
+
+        let padding = b"CHIAKI";
+        let mut min = 576_u32;
+        let mut max = 1454_u32;
+        let mut cur = mtu_in;
+        while (max - min) > 1 {
+            let mut success = false;
+            for attempt in 0..3_u32 {
+                let tag = self.senkusha_random_tag()?;
+                let mut packet = format_v7_av_ping(0, attempt as u16, tag, 0x1a);
+                while packet.len() + 0x1c < cur as usize {
+                    let index = packet.len() - 0x1a;
+                    packet.push(padding[index % padding.len()]);
+                }
+                self.udp
+                    .send(&packet)
+                    .map_err(|error| format!("senkusha mtu ping send failed: {error}"))?;
+                if self
+                    .wait_senkusha_pong(tag, 0, attempt as u16, Duration::from_millis(timeout_ms))?
+                    .is_some()
+                {
+                    success = true;
+                    break;
+                }
+            }
+            if success {
+                min = cur;
+            } else {
+                max = cur;
+            }
+            cur = min + (max - min) / 2;
+        }
+
+        let seq = self.seq_local;
+        self.send_data(
+            8,
+            &encode_senkusha_client_mtu_command(2, false, max, mtu_in),
+            true,
+            true,
+        )?;
+        self.wait_senkusha_data_ack(seq, Duration::from_secs(5))?;
+        Ok(min)
+    }
+
+    fn send_heartbeat(&mut self) -> Result<(), String> {
+        let message = encode_type_only(reflet_core::messages::PAYLOAD_HEARTBEAT);
+        self.send_data(1, &message, true, true)?;
+        Ok(())
+    }
+
+    /// Installs the window-driven controls before the stream starts.
+    pub fn set_controls(
+        &mut self,
+        controls: Arc<StreamControls>,
+        audio_commands: mpsc::Receiver<AudioCommand>,
+    ) {
+        self.controls = Some(controls);
+        self.audio_commands = Some(audio_commands);
+    }
+
+    fn send_microphone_enable(&mut self) -> Result<(), String> {
+        static AUDIO_HEADER: [u8; 14] = [
+            0x01, 0x10, 0x00, 0x00, 0xbb, 0x80, 0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x00, 0x01,
+        ];
+        let info = StreamInfo {
+            resolutions: Vec::new(),
+            audio_header: AUDIO_HEADER.to_vec(),
+            congestion_control_interval: 0,
+            ..Default::default()
+        };
+        let message = encode_stream_info(&info);
+        self.send_data(1, &message, true, true)?;
+        Ok(())
+    }
+
+    /// Connects through the PSN CTRL/DATA channels using already registered keys.
+    pub fn connect_psn(
+        mut config: ConsoleConfig,
+        sink: FrameSink,
+        mut psn: reflet_psn::psn_session::PsnSession,
+    ) -> Result<Self, String> {
+        config.host = psn.console_ip().to_string();
+        config.control_port = psn.ctrl_port();
+        eprintln!("psn-connect: registering console in this session");
+        let host = psn.register_default()?;
+        if let Err(error) = crate::psn::save_registration(&host, &config.host) {
+            eprintln!("psn-connect: cannot save the registration: {error}");
+        }
+        config.regist_key = host.rp_regist_key.clone();
+        config.rp_key = host.rp_key.clone();
+        if config.regist_key.len() != 16 || config.rp_key.len() != 16 {
+            return Err("PSN registration returned invalid keys".into());
+        }
+        eprintln!(
+            "psn-connect: init {}:{} (regist key {} bytes)",
+            config.host,
+            config.control_port,
+            config.regist_key.len()
+        );
+        let response = psn.http_request(init_request_psn(&config).as_bytes())?;
+        let head = parse_response_head(&response)
+            .ok_or_else(|| "malformed PSN session init response".to_string())?;
+        if head.status != 200 {
+            return Err(format!(
+                "PSN session init returned HTTP {} ({})",
+                head.status,
+                head.header("RP-Application-Reason").unwrap_or("no reason")
+            ));
+        }
+        let nonce = base64_decode(
+            head.header("RP-Nonce")
+                .ok_or_else(|| "PSN session init has no RP-Nonce".to_string())?,
+        );
+        if nonce.len() != 16 {
+            return Err("PSN RP-Nonce is not 16 bytes".into());
+        }
+        let rpcrypt = RpCrypt::auth(&nonce, &config.rp_key)
+            .ok_or_else(|| "PSN RpCrypt auth failed".to_string())?;
+
+        let mut counter = 0;
+        let request = ctrl_request(&config, &rpcrypt, &mut counter);
+        let response = psn.http_request(request.as_bytes())?;
+        let head = parse_response_head(&response)
+            .ok_or_else(|| "malformed PSN CTRL HTTP response".to_string())?;
+        if head.status != 200 {
+            return Err(format!(
+                "PSN CTRL returned HTTP {} ({})",
+                head.status,
+                head.header("RP-Application-Reason").unwrap_or("no reason")
+            ));
+        }
+        let mut ctrl: Box<dyn reflet_core::ctrl::CtrlLink> =
+            Box::new(psn.make_ctrl_link(rpcrypt.clone(), counter + 1));
+        ctrl_login_psn(&mut *ctrl)?;
+        eprintln!("psn-connect: CTRL logged in, punching DATA");
+        let data = psn.punch_data()?;
+        let udp = data.socket.into_std();
+        let socket_ref = socket2::SockRef::from(&udp);
+        let _ = socket_ref.set_recv_buffer_size(8 * 1024 * 1024);
+        let _ = socket_ref.set_send_buffer_size(1024 * 1024);
+        udp.set_read_timeout(Some(Duration::from_millis(10)))
+            .map_err(|error| format!("cannot configure PSN DATA timeout: {error}"))?;
+        let udp = Arc::new(udp);
+        eprintln!(
+            "psn-connect: DATA punched {}:{}",
+            data.peer_address, data.peer_port
+        );
+        let session_id = wait_ctrl_session_id(&mut *ctrl)?;
+        eprintln!("psn-connect: session id={session_id}");
+
+        let tag_local = (be32(&random_bytes(4)?) & 0x7fff_ffff) | 1;
+        let seq_local = be32(&random_bytes(4)?) & 0x7fff_ffff;
+        let mut session = Self {
+            config,
+            rpcrypt,
+            session_id,
+            udp,
+            ctrl: Some(ctrl),
+            psn_guard: None,
+            push_stop: Arc::new(AtomicBool::new(false)),
+            push_pump: None,
+            tag_local,
+            tag_remote: 0,
+            seq_local,
+            local_crypt: None,
+            remote_crypt: None,
+            remote_key_state: KeyState::default(),
+            gmac_buf: Vec::new(),
+            invalid_packets: 0,
+            verify_gmac: std::env::var_os("REFLET_VERIFY_GMAC").is_some(),
+            congestion_sent: 0,
+            key_pos_local: Arc::new(AtomicU64::new(0)),
+            fragments: BTreeMap::new(),
+            fragment_last: None,
+            control: ControlReassembler::default(),
+            control_rx: 0,
+            control_acked: 0,
+            takion_send_buffer: TakionSendBuffer::new(),
+            last_takion_resend: Instant::now(),
+            last_video_delta: VideoSnapshot::default(),
+            controls: None,
+            audio_commands: None,
+            virtual_prev: 0,
+            metric_frame_base: 0,
+            host_heartbeat_last: Instant::now(),
+            heartbeat_reply_pending: false,
+            last_client_heartbeat: Instant::now(),
+            last_ctrl_rep: Instant::now(),
+            bang_session_key: String::new(),
+            server_settings: None,
+            last_periodic_ts: Instant::now(),
+            video: new_decoder(),
+            audio_format: None,
+            audio_worker: None,
+            assembler: FrameAssembler::default(),
+            video_reorder: BTreeMap::new(),
+            video_reorder_next: None,
+            video_reorder_since: Instant::now(),
+            video_frame_last: None,
+            sink,
+            video_worker: None,
+            video_pts_us: 0,
+            feedback: None,
+            output_events: VecDeque::new(),
+            last_idr_request: None,
+            last_packet: Instant::now(),
+            handshake_key: random_bytes(16)?,
+            ecdh: Ecdh::generate().map_err(|error| format!("ECDH failed: {error:?}"))?,
+            remote_disconnected: false,
+            trace: std::env::var("REFLET_STREAM_TRACE").is_ok(),
+            packets: 0,
+            video_units: 0,
+            assembled: 0,
+            audio_packets: 0,
+            fec_recovered: 0,
+            frames_lost: 0,
+            stats_received: 0,
+            stats_lost: 0,
+            last_video_packet: None,
+            last_audio_packet: None,
+            congestion_at: Instant::now(),
+            quality_target_bitrate: 0,
+            quality_loss: 0,
+            first_frame_logged: false,
+        };
+        eprintln!("psn-connect: senkusha Takion");
+        session.takion_handshake()?;
+        session.negotiate_takion_version()?;
+        session.run_senkusha()?;
+        eprintln!("psn-connect: switching to stream");
+        psn.switch_to_stream()?;
+        session.start_takion_session();
+        session.handshake()?;
+        session.send_microphone_enable()?;
+        // the feedback thread sends the initial neutral state on startup
+        let push_context = psn.push_context();
+        let push_websocket = psn.take_websocket();
+        session.psn_guard = Some(psn.into_guard());
+        if let Some(websocket) = push_websocket {
+            session.start_push_pump(websocket, push_context);
+        }
+        eprintln!("psn-connect: microphone and initial feedback sent");
+        eprintln!("psn-connect: connected");
+        Ok(session)
+    }
+
+    /// Starts the thread that keeps the PSN push WebSocket alive for the whole
+    /// session: the push service drops idle websockets and the PSN session
+    /// membership lives on this connection.
+    fn start_push_pump(
+        &mut self,
+        websocket: reflet_psn::websocket::PsnWebSocket,
+        context: reflet_psn::remote_play::PushContext,
+    ) {
+        self.push_stop.store(false, Ordering::Relaxed);
+        let stop = Arc::clone(&self.push_stop);
+        self.push_pump = Some(
+            std::thread::Builder::new()
+                .name("reflet-psn-push".into())
+                .spawn(move || pump_psn_push(websocket, stop, context))
+                .expect("PSN push pump thread"),
+        );
     }
 
     /// Console address.
@@ -514,7 +1597,7 @@ impl ConsoleSession {
         eprintln!("console: sending BIG");
         self.send_big()?;
         eprintln!("console: reading BANG");
-        self.read_bang()?;
+        self.read_bang(true)?;
         eprintln!("console: controller connection");
         let controller = encode_controller_connection(0, true, 6);
         self.send_data(1, &controller, true, true)?;
@@ -523,6 +1606,17 @@ impl ConsoleSession {
         eprintln!("console: sending STREAMINFO ack");
         let ack = encode_type_only(PAYLOAD_STREAM_INFO_ACK);
         self.send_data(9, &ack, true, true)?;
+        // Sony Remote Play app handshake: report the crypto state to the
+        // console right after the stream info ack.
+        let client_info = ClientInfoMessage {
+            session_key: self.bang_session_key.clone(),
+            gcm_tag: 0,
+            key_pos: 0,
+        };
+        if std::env::var_os("REFLET_SONY_EXTRAS").is_some() {
+            self.send_data(1, &encode_client_info(&client_info), true, true)?;
+            eprintln!("console: CLIENTINFO sent");
+        }
         eprintln!("console: connected");
         Ok(())
     }
@@ -639,48 +1733,41 @@ impl ConsoleSession {
         first: bool,
         last: bool,
     ) -> Result<(), String> {
-        let mut key_pos = 0;
-        if self.local_crypt.is_some() {
-            key_pos = self.key_pos_local;
-            let advance = data.len() + data.len() % 16;
-            self.key_pos_local += advance as u64;
-        }
-        let prefix = if first { 9 } else { 8 };
-        let header = MessageHeader {
-            tag: self.tag_remote,
-            key_pos_low: key_pos as u32,
-            chunk_type: ChunkType::Data,
-            chunk_flags: if last { 1 } else { 0 },
-            payload_size: (prefix + data.len()) as u16,
-        };
-        let mut datagram = vec![PacketType::Control as u8];
-        datagram.extend(encode_message_header(&header));
-        datagram.extend(self.seq_local.to_be_bytes());
+        let seq = self.seq_local;
         self.seq_local = self.seq_local.wrapping_add(1);
-        datagram.extend(channel.to_be_bytes());
-        datagram.extend(0_u16.to_be_bytes());
-        if first {
-            datagram.push(0);
+        self.send_data_seq(seq, channel, data, first, last)
+    }
+
+    fn send_data_seq(
+        &mut self,
+        seq: u32,
+        channel: u16,
+        data: &[u8],
+        first: bool,
+        last: bool,
+    ) -> Result<(), String> {
+        let datagram = DataSender {
+            tag: self.tag_remote,
+            crypt: self.local_crypt.as_deref(),
+            key_pos_local: &self.key_pos_local,
         }
-        datagram.extend(data);
-        if let Some(crypt) = &self.local_crypt {
-            let mut hashed = datagram.clone();
-            hashed[9..13].fill(0);
-            let mac = crypt.gmac(key_pos, &hashed);
-            datagram[5..9].copy_from_slice(&mac);
-        }
+        .build(seq, channel, data, first, last);
         self.udp
             .send(&datagram)
             .map(|_| ())
-            .map_err(|error| format!("UDP send failed: {error}"))
+            .map_err(|error| format!("UDP send failed: {error}"))?;
+        self.takion_send_buffer
+            .push(seq, channel, data.to_vec(), first, last)
     }
 
+    /// Sends only a cumulative DATA_ACK. Out-of-order fragments are held until
+    /// the gap is filled, so the cumulative sequence is the safe acknowledgement.
     fn send_data_ack(&mut self, seq: u32) -> Result<(), String> {
         let mut key_pos = 0;
         if self.local_crypt.is_some() {
             let packet_size = 1 + MESSAGE_HEADER_SIZE + 0xc;
-            key_pos = self.key_pos_local;
-            self.key_pos_local += packet_size as u64 + (packet_size % 16) as u64;
+            let advance = packet_size as u64 + (packet_size % 16) as u64;
+            key_pos = self.key_pos_local.fetch_add(advance, Ordering::Relaxed);
         }
         let header = MessageHeader {
             tag: self.tag_remote,
@@ -715,6 +1802,7 @@ impl ConsoleSession {
         match self.udp.recv(&mut buffer) {
             Ok(size) => {
                 buffer.truncate(size);
+                self.last_packet = Instant::now();
                 Ok(Some(buffer))
             }
             Err(error)
@@ -741,7 +1829,7 @@ impl ConsoleSession {
             let Some(header) = decode_message_header(message) else {
                 continue;
             };
-            if header.chunk_type != ChunkType::Data || header.chunk_flags & 1 == 0 {
+            if header.chunk_type != ChunkType::Data {
                 continue;
             }
             let end = MESSAGE_HEADER_SIZE + header.payload_size as usize;
@@ -749,31 +1837,59 @@ impl ConsoleSession {
                 continue;
             }
             let payload = &message[MESSAGE_HEADER_SIZE..end];
-            if payload.len() < 6 {
+            if payload.len() < 8 {
                 continue;
             }
             let channel = be16(&payload[4..]);
             if channel_filter != 0xffff && channel != channel_filter {
                 continue;
             }
-            let prefix = if self.fragments.is_empty() { 9 } else { 8 };
-            if payload.len() < prefix {
+            let seq = be32(payload);
+            self.fragments.insert(seq, payload[8..].to_vec());
+            if header.chunk_flags & 1 != 0 {
+                self.fragment_last = Some(seq);
+            }
+            if self.fragments.len() > 64 {
+                self.fragments.clear();
+                self.fragment_last = None;
                 continue;
             }
-            let seq = be32(payload);
-            self.fragments.insert(seq, payload[prefix..].to_vec());
-            let mut data = Vec::new();
-            for fragment in self.fragments.values() {
-                data.extend(fragment);
+            let Some(last_seq) = self.fragment_last else {
+                continue;
+            };
+            if !self.fragments.contains_key(&last_seq) {
+                continue;
             }
             let first_seq = *self
                 .fragments
                 .keys()
                 .next()
                 .ok_or_else(|| "empty control fragment".to_string())?;
+            let mut expected = first_seq;
+            let mut gap = false;
+            for &fragment_seq in self.fragments.keys() {
+                if fragment_seq != expected {
+                    gap = true;
+                    break;
+                }
+                expected = fragment_seq.wrapping_add(1);
+            }
+            if gap {
+                continue;
+            }
+            let mut data = Vec::new();
+            for (&fragment_seq, fragment) in &self.fragments {
+                // The first fragment carries one extra header byte.
+                let skip = usize::from(fragment_seq == first_seq);
+                if fragment.len() < skip {
+                    continue;
+                }
+                data.extend_from_slice(&fragment[skip..]);
+            }
             self.fragments.clear();
+            self.fragment_last = None;
             if ack {
-                self.send_data_ack(first_seq)?;
+                self.send_data_ack(last_seq)?;
             }
             return Ok(data);
         }
@@ -825,13 +1941,17 @@ impl ConsoleSession {
         Ok(())
     }
 
-    fn read_bang(&mut self) -> Result<(), String> {
+    fn read_bang(&mut self, establish_crypto: bool) -> Result<(), String> {
         let payload = self.recv_data_message(0xffff, true)?;
         let bang = decode_bang(&payload).ok_or_else(|| "BANG rejected or malformed".to_string())?;
         eprintln!(
             "console: BANG server={} token={} key_ok={} version_ok={}",
             bang.server_version, bang.token, bang.encrypted_key_accepted, bang.version_accepted
         );
+        self.bang_session_key = bang.session_key.clone();
+        if !establish_crypto {
+            return Ok(());
+        }
         if !bang.encrypted_key_accepted {
             return Err("console rejected the encrypted key".to_string());
         }
@@ -839,28 +1959,65 @@ impl ConsoleSession {
             .ecdh
             .derive_secret(&bang.ecdh_pub_key, &self.handshake_key, &bang.ecdh_sig)
             .map_err(|error| format!("ECDH secret failed: {error:?}"))?;
-        self.local_crypt = GkCrypt::new(2, &self.handshake_key, &secret);
+        self.local_crypt = GkCrypt::new(2, &self.handshake_key, &secret).map(Arc::new);
         self.remote_crypt = GkCrypt::new(3, &self.handshake_key, &secret);
         if self.local_crypt.is_none() || self.remote_crypt.is_none() {
             return Err("session key derivation failed".to_string());
         }
-        self.key_pos_local = 0;
+        self.key_pos_local.store(0, Ordering::Relaxed);
+        // Feedback leaves on its own thread: a slow or blocked feedback send
+        // must never stall the AV drain, the control heartbeats or the
+        // presentation (chiaki sends feedback from a dedicated thread).
+        if let Some(crypt) = self.local_crypt.clone() {
+            if std::env::var_os("REFLET_NO_FEEDBACK").is_none() {
+                self.feedback = Some(FeedbackUpstream::start(
+                    crypt,
+                    Arc::clone(&self.udp),
+                    Arc::clone(&self.key_pos_local),
+                    self.trace,
+                ));
+            }
+        }
         Ok(())
     }
 
     fn read_stream_info(&mut self) -> Result<(), String> {
-        let payload = self.recv_data_message(0xffff, true)?;
+        let mut payload = Vec::new();
+        for _ in 0..32 {
+            payload = self.recv_data_message(0xffff, true)?;
+            let mut reader = reflet_core::protobuf::ProtoReader::new(&payload);
+            let mut message_type = 0;
+            while let Some(field) = reader.next_field() {
+                if field.number == 1 && field.wire == 0 {
+                    message_type = field.varint as u32;
+                    break;
+                }
+            }
+            if message_type == PAYLOAD_STREAM_INFO {
+                break;
+            }
+            eprintln!("console: ignoring control message type {message_type} before STREAMINFO");
+        }
+        let preview = &payload[..payload.len().min(48)];
+        eprintln!(
+            "console: STREAMINFO payload len={} hex={:02x?}",
+            payload.len(),
+            preview
+        );
         let info =
             decode_stream_info(&payload).ok_or_else(|| "malformed STREAMINFO".to_string())?;
         let Some(resolution) = info.resolutions.first() else {
             return Err("STREAMINFO has no resolution".to_string());
         };
         eprintln!(
-            "console: STREAMINFO {}x{} header={} bytes audio_header={}",
+            "console: STREAMINFO {}x{} header={} bytes audio_header={} start_timeout={} afk_timeout={} afk_timeout_disconnect={}",
             resolution.width,
             resolution.height,
             resolution.video_header.len(),
-            info.audio_header.len()
+            info.audio_header.len(),
+            info.start_timeout,
+            info.afk_timeout,
+            info.afk_timeout_disconnect
         );
         self.video
             .configure(&VideoConfig {
@@ -869,25 +2026,39 @@ impl ConsoleSession {
                 extradata: resolution.video_header.clone(),
             })
             .map_err(|error| format!("video decoder setup failed: {error:?}"))?;
+        eprintln!("console: video decoder {}", self.video.name());
         let format = parse_audio_header(&info.audio_header);
-        match OpusDecoder::new(&format) {
-            Ok(decoder) => self.audio = Some(decoder),
-            Err(error) => eprintln!("console: audio decoder unavailable: {error:?}"),
-        }
+        self.audio_format = Some(format);
         Ok(())
     }
 
     /// Runs the AV loop until `stop` is set or the console disconnects.
     pub fn run(&mut self, stop: &AtomicBool) -> Result<(), String> {
+        self.run_with_levels(stop, AudioLevels::default())
+    }
+
+    /// Runs the AV loop with shared audio levels.
+    pub fn run_with_levels(
+        &mut self,
+        stop: &AtomicBool,
+        levels: AudioLevels,
+    ) -> Result<(), String> {
         let mut last_state = ControllerState::default();
-        let mut last_sent_state;
-        let mut last_feedback;
-        let mut audio_out = AudioOutput::new().ok();
-        if let Some(output) = &audio_out {
-            output.set_volume(f32::from(self.config.volume) / 100.0);
-            output.set_muted(self.config.muted);
-        } else {
-            eprintln!("console: audio output unavailable");
+        let mut last_pushed_state = ControllerState::default();
+        match self.audio_format {
+            Some(format) => {
+                match AudioWorker::start(
+                    format,
+                    levels,
+                    f32::from(self.config.volume) / 100.0,
+                    self.config.muted,
+                    self.audio_commands.take(),
+                ) {
+                    Ok(worker) => self.audio_worker = Some(worker),
+                    Err(error) => eprintln!("console: audio output unavailable: {error}"),
+                }
+            }
+            None => eprintln!("console: audio stream was not negotiated"),
         }
         eprintln!(
             "console: requested {}x{} @ {} fps, HDR={}, {} kbps",
@@ -897,11 +2068,16 @@ impl ConsoleSession {
             self.config.mode.hdr,
             self.config.mode.max_bitrate_kbps
         );
-        self.send_feedback_state(&last_state)?;
-        last_sent_state = last_state;
-        last_feedback = Instant::now();
         let mut stats_at = Instant::now();
-        let mut input = GamepadInput::new();
+        let fake_input = std::env::var("REFLET_FAKE_INPUT")
+            .ok()
+            .and_then(|value| parse_fake_input(&value));
+        let stream_started = Instant::now();
+        let mut input = SessionInput::new(
+            self.controls
+                .as_ref()
+                .map(|controls| controls.input.clone()),
+        );
         if let Some(pad) = &input {
             eprintln!(
                 "console: controller {}",
@@ -910,66 +2086,282 @@ impl ConsoleSession {
         } else {
             eprintln!("console: no controller backend");
         }
+        if let Some(mut previous) = self.video_worker.take() {
+            previous.close_and_join();
+        }
+        let decoder = std::mem::replace(&mut self.video, Box::new(NullDecoder));
+        self.video_worker = Some(VideoWorker::start(decoder, self.sink.clone(), self.trace));
+        let _ = self.udp.set_read_timeout(Some(Duration::from_millis(1)));
+        let mut recv_buf = vec![0_u8; 64 * 1024];
+        let mut payload_buf = Vec::with_capacity(64 * 1024);
+        let mut idle_warned = false;
         while !stop.load(Ordering::Relaxed) {
-            let mut received_any = false;
-            for index in 0..64 {
-                let timeout = if index == 0 {
-                    Duration::from_millis(2)
-                } else {
-                    Duration::from_millis(0)
-                };
-                let Some(datagram) = self.recv_datagram(timeout)? else {
-                    break;
-                };
-                received_any = true;
-                self.handle_datagram(&datagram, &mut audio_out)?;
+            if self.ctrl.is_some() {
+                self.poll_psn_ctrl()?;
             }
-            if !received_any {
-                std::thread::sleep(Duration::from_millis(1));
+            // Bound the AV drain so control ACKs, heartbeats and feedback
+            // pushes always get a turn: an inbound burst must never starve the
+            // outbound paths the console times out on.
+            for _ in 0..64 {
+                match self.udp.recv(&mut recv_buf) {
+                    Ok(size) => {
+                        self.last_packet = Instant::now();
+                        self.handle_datagram(&recv_buf[..size], &mut payload_buf)?;
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(error) => return Err(format!("UDP receive failed: {error}")),
+                }
+            }
+            self.service_control(Instant::now())?;
+            self.drain_video_reorder(false);
+            if self.remote_disconnected {
+                break;
+            }
+            let idle = self.last_packet.elapsed();
+            if idle >= Duration::from_secs(30) {
+                return Err("console stopped sending media for 30 s".to_string());
+            }
+            if idle >= SESSION_IDLE_TIMEOUT {
+                if !idle_warned {
+                    eprintln!("console: no media for {idle:?}; keeping the session alive");
+                    let _ = self.send_idr_request();
+                    idle_warned = true;
+                }
+            } else {
+                idle_warned = false;
+            }
+            if self
+                .video_worker
+                .as_ref()
+                .is_some_and(VideoWorker::take_idr_request)
+            {
+                if let Err(error) = self.send_idr_request() {
+                    eprintln!("console: IDR request failed: {error}");
+                }
+            }
+            while let Some(event) = self.output_events.pop_front() {
+                if let Some(input) = &mut input {
+                    input.apply_output(event);
+                }
             }
 
-            let state = if let Some(input) = &mut input {
-                input.poll()
-            } else {
-                last_state
-            };
-            if state != last_state {
-                self.send_history(&last_state, &state)?;
-                last_state = state;
+            let states = input
+                .as_mut()
+                .map(SessionInput::take_states)
+                .unwrap_or_default();
+            let mut state = last_state;
+            for next in states {
+                if feedback::input_changed(&next, &state) || next.touch != state.touch {
+                    if self.trace {
+                        eprintln!("controller: {next:?}");
+                    }
+                    if let Some(upstream) = &self.feedback {
+                        upstream.push_events(feedback::diff_buttons(&state, &next));
+                    }
+                    state = next;
+                }
             }
-            if state != last_sent_state || last_feedback.elapsed() >= FEEDBACK_INTERVAL {
-                self.send_feedback_state(&state)?;
-                last_sent_state = state;
-                last_feedback = Instant::now();
+            if let Some(controls) = &self.controls {
+                let held = controls.buttons.poll(Instant::now());
+                if held != self.virtual_prev {
+                    let previous = ControllerState {
+                        buttons: self.virtual_prev,
+                        ..ControllerState::default()
+                    };
+                    let current = ControllerState {
+                        buttons: held,
+                        ..ControllerState::default()
+                    };
+                    if let Some(upstream) = &self.feedback {
+                        upstream.push_events(feedback::diff_buttons(&previous, &current));
+                    }
+                    self.virtual_prev = held;
+                }
             }
-            self.poll_history_tail()?;
+            if let Some((press_ms, release_ms)) = fake_input {
+                let elapsed = stream_started.elapsed().as_millis() as u64;
+                let active = match release_ms {
+                    // One-shot window [press_ms, release_ms).
+                    Some(release) => elapsed >= press_ms && elapsed < release,
+                    // Periodic pulse: press_ms is the period and the button is
+                    // held for the first 500 ms of each period. This feeds the
+                    // console's AFK detector without a human on the pad.
+                    None => elapsed % press_ms.max(1) < 500,
+                };
+                let mut fake = state;
+                if active {
+                    fake.buttons |= feedback::DPAD_DOWN;
+                } else {
+                    fake.buttons &= !feedback::DPAD_DOWN;
+                }
+                if feedback::input_changed(&fake, &state) {
+                    if let Some(upstream) = &self.feedback {
+                        upstream.push_events(feedback::diff_buttons(&state, &fake));
+                    }
+                    state = fake;
+                }
+            }
+            last_state = state;
+            let current = last_state;
+            if feedback::input_changed(&current, &last_pushed_state) {
+                if let Some(upstream) = &self.feedback {
+                    upstream.push_state(current);
+                }
+                last_pushed_state = current;
+            }
+            if self.congestion_at.elapsed() >= Duration::from_millis(200) {
+                if let Err(error) = self.send_congestion() {
+                    eprintln!("console: congestion send failed: {error}");
+                }
+            }
+            if stats_at.elapsed() >= Duration::from_secs(1) {
+                let counters = self
+                    .feedback
+                    .as_ref()
+                    .map(FeedbackUpstream::counters)
+                    .unwrap_or_default();
+                let hid_reports = input.as_ref().map(SessionInput::report_count).unwrap_or(0);
+                let hid_ignored = input
+                    .as_ref()
+                    .map(SessionInput::ignored_report_count)
+                    .unwrap_or(0);
+                eprintln!(
+                    "feedback: state={} hist={} tails={} qdrops={} pdrops={} err={} send_max_us={} key_pos={} hid_reports={} hid_ignored={}",
+                    counters.state_sent,
+                    counters.history_packets,
+                    counters.tails,
+                    counters.queue_drops,
+                    counters.pending_drops,
+                    counters.send_errors,
+                    counters.send_max_us,
+                    self.key_pos_local.load(Ordering::Relaxed),
+                    hid_reports,
+                    hid_ignored,
+                );
+            }
             if self.trace && stats_at.elapsed() >= Duration::from_secs(1) {
                 let seconds = stats_at.elapsed().as_secs_f64();
+                let video = self
+                    .video_worker
+                    .as_ref()
+                    .map(VideoWorker::take_delta)
+                    .unwrap_or_default();
+                self.last_video_delta = video;
+                let audio = self
+                    .audio_worker
+                    .as_ref()
+                    .map(AudioWorker::snapshot)
+                    .unwrap_or_default();
                 eprintln!(
-                    "stream: {:.0} pkt/s, {:.0} units/s, {:.1} au/s, decoded={}, {:.0} audio/s, decode={} ms/s",
+                    "stream: {:.0} pkt/s, {:.0} units/s, {:.1} au/s, decoded={}, empty={}, dropped={}, errors={}, skipped_idr={}, queue={}, {:.0} audio/s, decode={} ms/s, fec_rec={}, lost={}, invalid={}, audio_q={}..{} ms, underruns={}, audio_fec={}, plc={}, adrop={}, atrim={}, ctrl={}/{} cong={}",
                     self.packets as f64 / seconds,
                     self.video_units as f64 / seconds,
                     self.assembled as f64 / seconds,
-                    self.decoded,
+                    video.decoded,
+                    video.empty,
+                    video.dropped,
+                    video.errors,
+                    video.skipped_waiting_idr,
+                    video.queue_depth,
                     self.audio_packets as f64 / seconds,
-                    self.decode_micros / 1000,
+                    video.decode_micros / 1000,
+                    self.fec_recovered,
+                    self.frames_lost,
+                    self.invalid_packets,
+                    audio.queued_min_ms,
+                    audio.queued_max_ms,
+                    audio.underruns,
+                    audio.fec_recovered,
+                    audio.plc_frames,
+                    audio.dropped,
+                    audio.trimmed,
+                    self.control_rx,
+                    self.control_acked,
+                    self.congestion_sent,
                 );
                 self.packets = 0;
                 self.video_units = 0;
                 self.assembled = 0;
                 self.audio_packets = 0;
-                self.decode_micros = 0;
+                self.fec_recovered = 0;
+                self.frames_lost = 0;
+                self.invalid_packets = 0;
                 stats_at = Instant::now();
             }
         }
+        if let Some(mut worker) = self.video_worker.take() {
+            worker.close_and_join();
+        }
         let _ = self.send_disconnect();
+        Ok(())
+    }
+
+    fn poll_psn_ctrl(&mut self) -> Result<(), String> {
+        let Some(ctrl) = self.ctrl.as_mut() else {
+            return Ok(());
+        };
+        // chiaki sends a ctrl HEARTBEAT_REP every 4950 ms on the RUDP path
+        // (CTRL_RUDP_HEARTBEAT_REP_INTERVAL_MS): the console's liveness
+        // watchdog expects it, replies to its requests alone are not enough.
+        if self.last_ctrl_rep.elapsed() >= CTRL_HEARTBEAT_REP_INTERVAL {
+            ctrl.send(CTRL_HEARTBEAT_REPLY, &[])?;
+            self.last_ctrl_rep = Instant::now();
+        }
+        match ctrl.recv(Duration::from_millis(1)) {
+            Ok(message) => match message.message_type {
+                CTRL_HEARTBEAT_REQUEST => {
+                    ctrl.send(CTRL_HEARTBEAT_REPLY, &[])?;
+                    // chiaki anchors the proactive rep interval on the request
+                    // (heartbeat_rep_last_ms): no proactive rep is sent before
+                    // the console has asked for one.
+                    self.last_ctrl_rep = Instant::now();
+                }
+                CTRL_LOGIN_PIN_REQUEST => {
+                    return Err(
+                        "PIN authentication is disabled; pair the console through PSN.".to_string(),
+                    );
+                }
+                CTRL_SESSION_ID => {
+                    self.session_id = apply_session_id(ctrl.as_mut(), &message.payload)?;
+                }
+                CTRL_CHALLENGE_REQUEST => {
+                    // Asobi parses and validates the challenge (kind < 4) but
+                    // sends no reply for the 8-byte form; chiaki ignores unknown
+                    // ctrl types. Trace only.
+                    if self.trace {
+                        eprintln!(
+                            "control: challenge 0x41 ({} bytes) observed, no reply (Asobi behavior)",
+                            message.payload.len()
+                        );
+                    }
+                }
+                CTRL_LOGIN => {}
+                _ => {
+                    if self.trace {
+                        eprintln!(
+                            "control: unknown psn ctrl type={:#06x} payload={:02x?}",
+                            message.message_type, message.payload
+                        );
+                    }
+                }
+            },
+            Err(error) if error.contains("timed out") => {}
+            Err(error) => return Err(error),
+        }
         Ok(())
     }
 
     fn handle_datagram(
         &mut self,
         datagram: &[u8],
-        audio_out: &mut Option<AudioOutput>,
+        payload_buf: &mut Vec<u8>,
     ) -> Result<(), String> {
         let Some(packet_type) = datagram
             .first()
@@ -978,20 +2370,45 @@ impl ConsoleSession {
             return Ok(());
         };
         if packet_type == PacketType::Control {
-            self.handle_control(datagram);
+            self.handle_control(datagram)?;
             return Ok(());
         }
         if packet_type != PacketType::Video && packet_type != PacketType::Audio {
             return Ok(());
         }
+        let verified_key_pos = if let Some(crypt) = &self.remote_crypt {
+            if datagram.len() < 18 {
+                return Ok(());
+            }
+            let key_pos = self.remote_key_state.request_pos(be32(&datagram[14..18]));
+            if self.verify_gmac {
+                let mut buffer = std::mem::take(&mut self.gmac_buf);
+                buffer.clear();
+                buffer.extend_from_slice(datagram);
+                buffer[10..14].fill(0);
+                let mac = crypt.gmac(key_pos, &buffer);
+                self.gmac_buf = buffer;
+                if mac.as_slice() != &datagram[10..14] {
+                    self.invalid_packets += 1;
+                    return Ok(());
+                }
+            }
+            self.remote_key_state.commit(key_pos);
+            Some(key_pos)
+        } else {
+            None
+        };
         let Some(packet) = parse_av_packet(datagram, true) else {
             return Ok(());
         };
         self.packets += 1;
-        let mut payload = packet.payload.to_vec();
-        if let Some(crypt) = &self.remote_crypt {
-            crypt.crypt(u64::from(packet.key_pos_low) + 16, &mut payload);
+        self.note_packet(packet.is_video, packet.packet_index);
+        payload_buf.clear();
+        payload_buf.extend_from_slice(packet.payload);
+        if let (Some(crypt), Some(key_pos)) = (&self.remote_crypt, verified_key_pos) {
+            crypt.crypt(key_pos + 16, payload_buf.as_mut_slice());
         }
+        let payload = payload_buf.as_slice();
         if packet.is_video {
             self.video_units += 1;
             if !self.first_frame_logged {
@@ -1006,63 +2423,246 @@ impl ConsoleSession {
                 );
                 self.first_frame_logged = true;
             }
-            if let Some(access_unit) = self.assembler.push(&packet, &payload) {
-                self.assembled += 1;
-                let started = Instant::now();
-                match self.video.decode(&access_unit) {
-                    Ok(frames) => {
-                        self.decode_micros += started.elapsed().as_micros() as u64;
-                        self.decoded += frames.len() as u64;
-                        for frame in frames {
-                            if self.trace {
-                                let mean = frame
-                                    .rgba
-                                    .chunks(4)
-                                    .step_by(4096)
-                                    .map(|pixel| {
-                                        u32::from(pixel[0])
-                                            + u32::from(pixel[1])
-                                            + u32::from(pixel[2])
-                                    })
-                                    .sum::<u32>()
-                                    / (frame.rgba.len() / 4 / 4096).max(1) as u32;
-                                eprintln!(
-                                    "stream: decoded {}x{} mean={mean}",
-                                    frame.width, frame.height
-                                );
-                            }
-                            self.sink.publish(frame);
-                        }
-                    }
-                    Err(error) => eprintln!("console: video decode failed: {error:?}"),
-                }
+            self.video_reorder.insert(
+                packet.packet_index,
+                PendingVideoPacket {
+                    frame_index: packet.frame_index,
+                    unit_index: packet.unit_index,
+                    units_in_frame_total: packet.units_in_frame_total,
+                    units_in_frame_fec: packet.units_in_frame_fec,
+                    payload: payload.to_vec(),
+                },
+            );
+            if self.video_reorder_next.is_none() {
+                self.video_reorder_next = Some(packet.packet_index);
+                self.video_reorder_since = Instant::now();
+            }
+            if self.video_reorder.len() > 256 {
+                self.frames_lost += 1;
+                self.video_reorder.clear();
+                self.video_reorder_next = None;
+                let _ = self.send_idr_request();
+            } else {
+                self.drain_video_reorder(false);
             }
         } else {
             self.audio_packets += 1;
-            self.push_audio(&packet, &payload, audio_out);
+            if let Some(worker) = &self.audio_worker {
+                worker.push(AudioPacket {
+                    frame_index: packet.frame_index,
+                    units_in_frame_fec: packet.units_in_frame_fec,
+                    units_in_frame_total: packet.units_in_frame_total,
+                    payload: payload.to_vec(),
+                    haptics: packet.is_haptics,
+                });
+            }
         }
         Ok(())
     }
 
-    fn handle_control(&mut self, datagram: &[u8]) {
-        if datagram.len() < 1 + MESSAGE_HEADER_SIZE + 9 {
-            return;
+    fn drain_video_reorder(&mut self, force: bool) {
+        loop {
+            let Some(next) = self.video_reorder_next else {
+                return;
+            };
+            if let Some(packet) = self.video_reorder.remove(&next) {
+                self.process_video_packet(packet);
+                self.video_reorder_next = Some(next.wrapping_add(1));
+                self.video_reorder_since = Instant::now();
+                continue;
+            }
+            if self.video_reorder.is_empty() {
+                self.video_reorder_next = None;
+                return;
+            }
+            if force || self.video_reorder_since.elapsed() >= Duration::from_millis(16) {
+                if let Some(&first) = self.video_reorder.keys().next() {
+                    self.video_reorder_next = Some(first);
+                    self.video_reorder_since = Instant::now();
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+
+    fn process_video_packet(&mut self, packet: PendingVideoPacket) {
+        // chiaki videoreceiver: a frame gap is reported at the FRAME level so
+        // the console marks exactly those frames corrupt and repairs.
+        let frame = packet.frame_index;
+        if let Some(prev) = self.video_frame_last {
+            if frame != prev && frame != prev.wrapping_add(1) {
+                let _ = self.send_corrupt_frame(prev.wrapping_add(1), frame.wrapping_sub(1));
+                self.frames_lost += 1;
+            }
+        }
+        self.video_frame_last = Some(frame);
+        if let Some(assembled) = self.assembler.push_unit(
+            packet.frame_index,
+            packet.unit_index,
+            packet.units_in_frame_total,
+            packet.units_in_frame_fec,
+            &packet.payload,
+        ) {
+            self.assembled += 1;
+            if assembled.recovered {
+                self.fec_recovered += 1;
+                if self.trace {
+                    eprintln!(
+                        "stream: FEC recovered frame={} units={}/{}",
+                        packet.frame_index, assembled.units_received, assembled.units_expected
+                    );
+                }
+            }
+            if let Some(worker) = &self.video_worker {
+                let pts_us = self.video_pts_us;
+                let frame_duration = 1_000_000 / u64::from(self.config.mode.fps.max(1));
+                self.video_pts_us = self.video_pts_us.saturating_add(frame_duration);
+                worker.push(
+                    packet.frame_index,
+                    assembled.data,
+                    assembled.is_keyframe,
+                    pts_us,
+                );
+            }
+        }
+        if self.assembler.take_failed() {
+            self.frames_lost += 1;
+            if let Err(error) = self.send_idr_request() {
+                eprintln!("console: IDR request failed: {error}");
+            }
+        }
+    }
+
+    fn handle_control(&mut self, datagram: &[u8]) -> Result<(), String> {
+        if datagram.len() < 1 + MESSAGE_HEADER_SIZE {
+            return Ok(());
         }
         let Some(header) = decode_message_header(&datagram[1..]) else {
-            return;
+            return Ok(());
         };
-        if header.chunk_type != ChunkType::Data {
-            return;
+        match header.chunk_type {
+            ChunkType::Data => self.handle_control_data(datagram, header),
+            ChunkType::DataAck => self.handle_data_ack(datagram, header),
+            ChunkType::Heartbeat => {
+                // SCTP path keepalive: echo the heartbeat info back as a
+                // HEARTBEAT_ACK so the console's association watchdog stays
+                // fed. Asobi's real SCTP stack does this; chiaki's minimal
+                // takion subset drops the chunk, which is why it dies on PSN.
+                let info = &datagram[1 + MESSAGE_HEADER_SIZE..];
+                self.send_raw_chunk(ChunkType::HeartbeatAck, info)?;
+                if self.trace {
+                    eprintln!("takion: heartbeat chunk acked ({} info bytes)", info.len());
+                }
+                Ok(())
+            }
+            ChunkType::HeartbeatAck => {
+                if self.trace {
+                    eprintln!("takion: heartbeat ack received");
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         }
+    }
+
+    /// Sends a raw Takion chunk without the DATA framing (SCTP HEARTBEAT /
+    /// HEARTBEAT_ACK): header + info only, no seq/channel.
+    fn send_raw_chunk(&mut self, chunk_type: ChunkType, info: &[u8]) -> Result<(), String> {
+        let mut key_pos = 0;
+        if self.local_crypt.is_some() {
+            let advance = info.len() + info.len() % 16;
+            key_pos = self
+                .key_pos_local
+                .fetch_add(advance as u64, Ordering::Relaxed);
+        }
+        let header = MessageHeader {
+            tag: self.tag_remote,
+            key_pos_low: key_pos as u32,
+            chunk_type,
+            chunk_flags: 0,
+            payload_size: info.len() as u16,
+        };
+        let mut datagram = vec![PacketType::Control as u8];
+        datagram.extend(encode_message_header(&header));
+        datagram.extend(info);
+        if let Some(crypt) = &self.local_crypt {
+            let mut hashed = datagram.clone();
+            hashed[9..13].fill(0);
+            let mac = crypt.gmac(key_pos, &hashed);
+            datagram[5..9].copy_from_slice(&mac);
+        }
+        self.udp
+            .send(&datagram)
+            .map(|_| ())
+            .map_err(|error| format!("UDP send failed: {error}"))
+    }
+
+    fn handle_control_data(
+        &mut self,
+        datagram: &[u8],
+        header: MessageHeader,
+    ) -> Result<(), String> {
         let end = 1 + MESSAGE_HEADER_SIZE + header.payload_size as usize;
         if end > datagram.len() {
-            return;
+            return Ok(());
         }
         let payload = &datagram[1 + MESSAGE_HEADER_SIZE..end];
-        if payload.len() < 9 || payload[8] != 0 {
-            return;
+        if payload.len() < 9 {
+            return Ok(());
         }
-        let mut reader = reflet_core::protobuf::ProtoReader::new(&payload[9..]);
+        let seq = be32(payload);
+        let channel = be16(&payload[4..]);
+        let last = header.chunk_flags & 1 != 0;
+        let messages = self.control.push(seq, channel, payload[8..].to_vec(), last);
+        let mut acknowledged = false;
+        for message in messages {
+            self.control_rx = self.control_rx.saturating_add(1);
+            if self.trace {
+                eprintln!(
+                    "control: data seq={}..{} channel={} type={} len={}",
+                    message.first_seq,
+                    message.last_seq,
+                    message.channel,
+                    message.data_type,
+                    message.payload.len()
+                );
+                if message.data_type == reflet_core::messages::PAYLOAD_BIG as u8 {
+                    eprintln!(
+                        "control: big payload hex={}",
+                        reflet_core::crypto::hex_encode(&message.payload)
+                    );
+                } else if message.payload.len() > 2 {
+                    eprintln!(
+                        "control: payload hex={}",
+                        reflet_core::crypto::hex_encode(&message.payload)
+                    );
+                }
+            }
+            self.handle_control_message(&message)?;
+            // Acknowledge the complete message, never the first fragment.
+            self.send_data_ack(message.last_seq)?;
+            self.control_acked = self.control_acked.saturating_add(1);
+            acknowledged = true;
+        }
+        if !acknowledged {
+            // A retransmitted fragment is not dispatched again, but the console
+            // still needs the cumulative ACK. Otherwise one lost ACK makes it
+            // retransmit the same heartbeat until its send window closes.
+            if let Some(last_acked) = self.control.ack_high() {
+                self.send_data_ack(last_acked)?;
+                self.control_acked = self.control_acked.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_control_message(&mut self, message: &ControlMessage) -> Result<(), String> {
+        if message.data_type != reflet_core::takion::MessageDataType::Protobuf as u8 {
+            self.handle_controller_output(message.data_type, &message.payload);
+            return Ok(());
+        }
+        let mut reader = reflet_core::protobuf::ProtoReader::new(&message.payload);
         let mut message_type = 0;
         let mut inner = None;
         while let Some(field) = reader.next_field() {
@@ -1072,178 +2672,364 @@ impl ConsoleSession {
                 inner = Some(field.bytes.to_vec());
             }
         }
-        if message_type == reflet_core::messages::PAYLOAD_DISCONNECT {
-            let mut reason = String::new();
-            if let Some(inner) = inner {
-                let mut reader = reflet_core::protobuf::ProtoReader::new(&inner);
-                while let Some(field) = reader.next_field() {
-                    if field.number == 1 && field.wire == 2 {
-                        reason = String::from_utf8_lossy(field.bytes).into_owned();
-                    }
+        match message_type {
+            reflet_core::messages::PAYLOAD_HEARTBEAT => {
+                self.host_heartbeat_last = Instant::now();
+                self.heartbeat_reply_pending = true;
+                if self.trace {
+                    eprintln!("control: host heartbeat");
                 }
             }
-            eprintln!("console: remote disconnect: {reason}");
-            self.remote_disconnected = true;
-        }
-    }
-
-    fn push_audio(
-        &mut self,
-        packet: &AvPacket<'_>,
-        payload: &[u8],
-        audio_out: &Option<AudioOutput>,
-    ) {
-        if packet.is_haptics {
-            return;
-        }
-        let unit_size = ((packet.units_in_frame_fec >> 8) & 0xff) as usize;
-        let sources = (packet.units_in_frame_fec & 0x0f) as usize;
-        let fec = ((packet.units_in_frame_fec >> 4) & 0x0f) as usize;
-        if unit_size == 0 || sources == 0 {
-            return;
-        }
-        if (sources + fec) as u16 != packet.units_in_frame_total {
-            return;
-        }
-        if payload.len() != unit_size * packet.units_in_frame_total as usize {
-            return;
-        }
-        for index in 0..sources {
-            let frame = packet.frame_index.wrapping_add(index as u16);
-            self.audio_slots
-                .entry(frame)
-                .or_insert_with(|| payload[index * unit_size..(index + 1) * unit_size].to_vec());
-        }
-        while self.audio_slots.len() > 16 {
-            if let Some(key) = self.audio_slots.keys().next().copied() {
-                self.audio_slots.remove(&key);
+            reflet_core::messages::PAYLOAD_SERVER_SETTINGS => {
+                if let Some(settings) = decode_server_settings(&message.payload) {
+                    self.server_settings = Some(settings);
+                    eprintln!(
+                        "console: SERVERSETTINGS idr_period={} send_periodic_timestamp={}",
+                        settings.idr_period, settings.send_periodic_timestamp
+                    );
+                }
+            }
+            reflet_core::messages::PAYLOAD_DISCONNECT => {
+                let mut reason = String::new();
+                if let Some(inner) = inner {
+                    let mut reader = reflet_core::protobuf::ProtoReader::new(&inner);
+                    while let Some(field) = reader.next_field() {
+                        if field.number == 1 && field.wire == 2 {
+                            reason = String::from_utf8_lossy(field.bytes).into_owned();
+                        }
+                    }
+                }
+                eprintln!(
+                    "console: remote disconnect: {reason} (control rx={} acked={})",
+                    self.control_rx, self.control_acked
+                );
+                self.remote_disconnected = true;
+            }
+            reflet_core::messages::PAYLOAD_FPS_CHANGE => {
+                if let Some(fps) = reflet_core::messages::decode_fps_change(&message.payload) {
+                    self.apply_fps(fps);
+                }
+            }
+            reflet_core::messages::PAYLOAD_CONNECTION_QUALITY => {
+                if let Some(inner) = &inner {
+                    let mut reader = reflet_core::protobuf::ProtoReader::new(inner);
+                    while let Some(field) = reader.next_field() {
+                        match (field.number, field.wire) {
+                            (1, 0) => self.quality_target_bitrate = field.varint as u32,
+                            (6, 0) => self.quality_loss = field.varint,
+                            _ => {}
+                        }
+                    }
+                }
+                if self.trace {
+                    eprintln!(
+                        "control: quality target={} kbps loss={}",
+                        self.quality_target_bitrate, self.quality_loss
+                    );
+                }
+            }
+            reflet_core::messages::PAYLOAD_CORRUPT_FRAME => {
+                self.frames_lost += 1;
+                if let Err(error) = self.send_idr_request() {
+                    eprintln!("console: IDR request failed: {error}");
+                }
+                if self.trace {
+                    eprintln!("control: corrupt frame notification");
+                }
+            }
+            _ => {
+                if self.trace {
+                    eprintln!(
+                        "control: message type={message_type} len={}",
+                        message.payload.len()
+                    );
+                }
             }
         }
-        if !self.audio_started {
-            if self.audio_slots.len() < 3 {
+        Ok(())
+    }
+
+    fn handle_data_ack(&mut self, datagram: &[u8], header: MessageHeader) -> Result<(), String> {
+        let end = 1 + MESSAGE_HEADER_SIZE + header.payload_size as usize;
+        if end > datagram.len() {
+            return Ok(());
+        }
+        let payload = &datagram[1 + MESSAGE_HEADER_SIZE..end];
+        if payload.len() < 0xc {
+            return Ok(());
+        }
+        let seq = be32(payload);
+        self.takion_send_buffer.ack(seq);
+        let gap_blocks = usize::from(be16(&payload[8..]));
+        if payload.len() < 0xc + gap_blocks * 4 {
+            return Ok(());
+        }
+        if self.trace {
+            eprintln!("control: data ack seq={seq} gaps={gap_blocks}");
+        }
+        Ok(())
+    }
+
+    fn service_control(&mut self, now: Instant) -> Result<(), String> {
+        if now.duration_since(self.last_takion_resend) >= Duration::from_millis(100) {
+            self.last_takion_resend = now;
+            let udp = &self.udp;
+            let trace = self.trace;
+            let tag = self.tag_remote;
+            let crypt = self.local_crypt.clone();
+            let key_pos_local = self.key_pos_local.clone();
+            if let Err(error) = self.takion_send_buffer.service(
+                now,
+                trace,
+                &mut |seq, channel, data, first, last| {
+                    let datagram = DataSender {
+                        tag,
+                        crypt: crypt.as_deref(),
+                        key_pos_local: &key_pos_local,
+                    }
+                    .build(seq, channel, data, first, last);
+                    udp.send(&datagram)
+                        .map(|_| ())
+                        .map_err(|error| format!("UDP send failed: {error}"))
+                },
+            ) {
+                if self.trace {
+                    eprintln!("takion: send buffer service: {error}");
+                }
+            }
+        }
+        // chiaki has no heartbeat-reply path: the console's Takion heartbeats
+        // are ignored and only our own 1 Hz heartbeat is sent. Echoing every
+        // console heartbeat triples the DATA rate and the loss surface.
+        let echo_enabled = std::env::var_os("REFLET_HEARTBEAT_ECHO").is_some();
+        let reply_due = echo_enabled
+            && self.heartbeat_reply_pending
+            && now.duration_since(self.last_client_heartbeat) >= Duration::from_millis(20);
+        if reply_due || now.duration_since(self.last_client_heartbeat) >= Duration::from_secs(1) {
+            self.send_heartbeat()?;
+            self.last_client_heartbeat = now;
+            self.heartbeat_reply_pending = false;
+        }
+        let host_age = now.duration_since(self.host_heartbeat_last);
+        if self.trace && host_age >= Duration::from_secs(5) && host_age < Duration::from_secs(6) {
+            eprintln!("control: no host heartbeat for {host_age:?}");
+        }
+        // Sony Remote Play app upstream: periodic timestamps and real
+        // per-second pipeline metrics keep the console's stream health
+        // monitor fed (takion.proto ClientMetric, categories VIDEO_DECODE
+        // and VIDEO_DECODEDPICTUREDROP).
+        if std::env::var_os("REFLET_SONY_EXTRAS").is_some()
+            && now.duration_since(self.last_periodic_ts) >= Duration::from_secs(1)
+        {
+            self.last_periodic_ts = now;
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_micros() as u64)
+                .unwrap_or(0);
+            self.send_data(
+                1,
+                &encode_periodic_timestamp(&timestamp.to_le_bytes(), 1),
+                true,
+                true,
+            )?;
+            let video = self.last_video_delta;
+            let mut stages = Vec::new();
+            if video.decoded > 0 {
+                let average =
+                    video.decode_micros.checked_div(video.decoded).unwrap_or(0) as f32 / 1000.0;
+                stages.push(ClientMetricStage {
+                    category: 6,
+                    start_frame: self.metric_frame_base as i32,
+                    end_frame: (self.metric_frame_base + video.decoded) as i32,
+                    count: video.decoded as i32,
+                    average,
+                    std_dev: 0.0,
+                    min_val: average,
+                    max_val: average,
+                });
+            }
+            if video.dropped > 0 {
+                stages.push(ClientMetricStage {
+                    category: 7,
+                    start_frame: self.metric_frame_base as i32,
+                    end_frame: (self.metric_frame_base + video.decoded) as i32,
+                    count: video.dropped as i32,
+                    average: 0.0,
+                    std_dev: 0.0,
+                    min_val: 0.0,
+                    max_val: 0.0,
+                });
+            }
+            self.metric_frame_base += video.decoded;
+            if !stages.is_empty() {
+                self.send_data(1, &encode_client_metric(&stages), true, true)?;
+            }
+            if self.trace {
+                eprintln!("control: periodic timestamp + client metric sent");
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_controller_output(&mut self, data_type: u8, data: &[u8]) {
+        use reflet_core::takion::MessageDataType;
+        let event = if data_type == MessageDataType::Rumble as u8 {
+            if data.len() < 3 {
                 return;
             }
-            self.audio_next = *self.audio_slots.keys().next().expect("non-empty");
-            self.audio_started = true;
-        }
-        loop {
-            if let Some(data) = self.audio_slots.remove(&self.audio_next) {
-                if let (Some(decoder), Some(output)) = (&mut self.audio, audio_out) {
-                    match decoder.decode(&data) {
-                        Ok(pcm) => output.push_interleaved_stereo(&pcm),
-                        Err(error) => eprintln!("console: opus decode failed: {error:?}"),
-                    }
-                }
-                self.audio_next = self.audio_next.wrapping_add(1);
-                self.audio_stall = 0;
-            } else {
-                if !self.audio_slots.is_empty() && self.audio_stall >= 8 {
-                    self.audio_next = *self.audio_slots.keys().next().expect("non-empty");
-                    self.audio_stall = 0;
-                    continue;
-                }
-                self.audio_stall = self.audio_stall.saturating_add(1);
-                break;
+            Some(ControllerOutput::Rumble {
+                left: data[1],
+                right: data[2],
+            })
+        } else if data_type == MessageDataType::TriggerEffects as u8 {
+            if data.len() < 25 {
+                return;
+            }
+            let mut left = [0_u8; 10];
+            let mut right = [0_u8; 10];
+            left.copy_from_slice(&data[5..15]);
+            right.copy_from_slice(&data[15..25]);
+            Some(ControllerOutput::TriggerEffects {
+                type_left: data[1],
+                left,
+                type_right: data[2],
+                right,
+            })
+        } else if data_type == MessageDataType::PadInfo as u8 {
+            match data.len() {
+                0x19 => Some(ControllerOutput::PadInfo {
+                    player_index: data[8],
+                    led: [data[9], data[10], data[11]],
+                    haptic_intensity: data[20],
+                    trigger_intensity: data[21],
+                    motion_reset: data[12] != 0,
+                }),
+                0x11 => Some(ControllerOutput::PadInfo {
+                    player_index: data[0],
+                    led: [data[1], data[2], data[3]],
+                    haptic_intensity: data[12],
+                    trigger_intensity: data[13],
+                    motion_reset: data[4] != 0,
+                }),
+                _ => None,
+            }
+        } else {
+            if self.trace {
+                let end = data.len().min(32);
+                eprintln!(
+                    "control: type={data_type} len={} bytes={:02x?}",
+                    data.len(),
+                    &data[..end]
+                );
+            }
+            None
+        };
+        if let Some(event) = event {
+            self.output_events.push_back(event);
+            while self.output_events.len() > 32 {
+                self.output_events.pop_front();
             }
         }
     }
 
-    fn send_feedback_state(&mut self, state: &ControllerState) -> Result<(), String> {
+    fn note_packet(&mut self, is_video: bool, packet_index: u16) {
+        let last = if is_video {
+            &mut self.last_video_packet
+        } else {
+            &mut self.last_audio_packet
+        };
+        if let Some(previous) = *last {
+            let gap = packet_index.wrapping_sub(previous).wrapping_sub(1);
+            if gap > 0 && gap < 512 {
+                self.stats_lost = self.stats_lost.saturating_add(u32::from(gap));
+            }
+        }
+        *last = Some(packet_index);
+        self.stats_received = self.stats_received.saturating_add(1);
+    }
+
+    fn send_congestion(&mut self) -> Result<(), String> {
+        self.congestion_at = Instant::now();
+        self.congestion_sent += 1;
+        let received = self.stats_received.min(u32::from(u16::MAX)) as u16;
+        let lost = self.stats_lost.min(u32::from(u16::MAX)) as u16;
+        self.stats_received = 0;
+        self.stats_lost = 0;
+        // Chiaki clamps the reported loss at packet_loss_max (default 5%):
+        // the console's congestion controller thrashes on the raw wifi loss
+        // figures and that is what ends the session.
+        let total = u32::from(received) + u32::from(lost);
+        let (received, lost) = if total > 0 {
+            let loss = f64::from(lost) / f64::from(total);
+            if loss > PACKET_LOSS_MAX {
+                let lost = (f64::from(total) * PACKET_LOSS_MAX) as u16;
+                ((total as u16).saturating_sub(lost), lost)
+            } else {
+                (received, lost)
+            }
+        } else {
+            (received, lost)
+        };
         let Some(crypt) = &self.local_crypt else {
             return Ok(());
         };
-        let payload = feedback::encode_feedback_state(state);
-        let key_pos = self.key_pos_local;
-        let advance = payload.len() + 16;
-        self.key_pos_local += advance as u64 + (advance % 16) as u64;
-        let mut encrypted = payload;
-        crypt.crypt(key_pos + 16, &mut encrypted);
-        let mut packet = vec![PacketType::FeedbackState as u8];
-        packet.extend(self.state_seq.to_be_bytes());
-        self.state_seq = self.state_seq.wrapping_add(1);
-        packet.push(0);
-        packet.extend((key_pos as u32).to_be_bytes());
-        packet.extend(0_u32.to_be_bytes());
-        packet.extend(&encrypted);
+        let advance = 15_u64;
+        let key_pos = self
+            .key_pos_local
+            .fetch_add(advance + (advance % 16), Ordering::Relaxed);
+        let mut packet = [0_u8; 15];
+        packet[0] = PacketType::Congestion as u8;
+        packet[3..5].copy_from_slice(&received.to_be_bytes());
+        packet[5..7].copy_from_slice(&lost.to_be_bytes());
+        packet[11..15].copy_from_slice(&(key_pos as u32).to_be_bytes());
+        let key_pos_bytes = [packet[11], packet[12], packet[13], packet[14]];
+        packet[11..15].fill(0);
         let mac = crypt.gmac(key_pos, &packet);
-        packet[8..12].copy_from_slice(&mac);
+        packet[11..15].copy_from_slice(&key_pos_bytes);
+        packet[7..11].copy_from_slice(&mac);
         self.udp
             .send(&packet)
             .map(|_| ())
-            .map_err(|error| format!("feedback send failed: {error}"))
+            .map_err(|error| format!("congestion send failed: {error}"))
     }
 
-    fn send_history(
-        &mut self,
-        previous: &ControllerState,
-        current: &ControllerState,
-    ) -> Result<(), String> {
-        let events = feedback::diff_buttons(previous, current);
-        if events.is_empty() {
-            return Ok(());
+    fn send_idr_request(&mut self) -> Result<(), String> {
+        if let Some(last) = self.last_idr_request {
+            if last.elapsed() < Duration::from_millis(500) {
+                return Ok(());
+            }
         }
-        for event in &events {
-            self.history.push_back(*event);
-            self.history_seq = self.history_seq.wrapping_add(1);
-        }
-        while self.history.len() > 16 {
-            self.history.pop_front();
-        }
-        let seq = self.history_seq.wrapping_sub(1);
-        let count = self.history.len().min(8);
-        let mut payload = Vec::new();
-        for event in self.history.iter().skip(self.history.len() - count) {
-            payload.extend_from_slice(&event.buf[..event.len]);
-        }
-        payload.truncate(255);
-        self.send_history_packet(seq, count as u8, payload)
+        self.last_idr_request = Some(Instant::now());
+        let message = encode_type_only(reflet_core::messages::PAYLOAD_IDR_REQUEST);
+        self.send_data(2, &message, true, true)
     }
 
-    fn send_history_packet(&mut self, seq: u16, count: u8, payload: Vec<u8>) -> Result<(), String> {
-        let Some(crypt) = &self.local_crypt else {
-            return Ok(());
-        };
-        let key_pos = self.key_pos_local;
-        let advance = payload.len() + 16;
-        self.key_pos_local += advance as u64 + (advance % 16) as u64;
-        let mut encrypted = payload.clone();
-        crypt.crypt(key_pos + 16, &mut encrypted);
-        let mut packet = vec![PacketType::FeedbackHistory as u8];
-        packet.extend(seq.to_be_bytes());
-        packet.push(count.saturating_sub(1));
-        packet.extend((key_pos as u32).to_be_bytes());
-        packet.extend(0_u32.to_be_bytes());
-        packet.extend(&encrypted);
-        let mac = crypt.gmac(key_pos, &packet);
-        packet[8..12].copy_from_slice(&mac);
-        self.udp
-            .send(&packet)
-            .map_err(|error| format!("history send failed: {error}"))?;
-        self.history_last = Some((seq, count, payload, Instant::now(), 0));
-        Ok(())
+    /// Reports a lost packet range to the console (chiaki CORRUPTFRAME parity,
+    /// channel 2) so its encoder marks the frames lost and repairs instead of
+    /// assuming a healthy receiver.
+    fn send_corrupt_frame(&mut self, start: u16, end: u16) -> Result<(), String> {
+        let message = reflet_core::messages::encode_corrupt_frame(u32::from(start), u32::from(end));
+        self.send_data(2, &message, true, true)
     }
 
-    fn poll_history_tail(&mut self) -> Result<(), String> {
-        let Some((seq, count, payload, sent, index)) = &self.history_last else {
-            return Ok(());
-        };
-        if *index >= HISTORY_TAIL_MS.len() {
-            return Ok(());
+    fn apply_fps(&mut self, fps: u32) {
+        if !(1..=240).contains(&fps) {
+            eprintln!("console: ignoring FPSCHANGE {fps}");
+            return;
         }
-        if sent.elapsed() < Duration::from_millis(HISTORY_TAIL_MS[*index]) {
-            return Ok(());
+        if fps != self.config.mode.fps {
+            eprintln!("console: FPSCHANGE {} -> {fps}", self.config.mode.fps);
         }
-        let (seq, count, payload) = (*seq, *count, payload.clone());
-        self.send_history_packet(seq, count, payload)?;
-        if let Some(entry) = &mut self.history_last {
-            entry.4 += 1;
-        }
-        Ok(())
+        self.config.mode.fps = fps;
     }
 
     /// Sends the disconnect message and stops the console session.
     pub fn shutdown(&mut self) {
         let _ = self.send_disconnect();
+        self.push_stop.store(true, Ordering::Relaxed);
+        if let Some(pump) = self.push_pump.take() {
+            let _ = pump.join();
+        }
     }
 
     fn send_disconnect(&mut self) -> Result<(), String> {
@@ -1255,12 +3041,91 @@ impl ConsoleSession {
     }
 }
 
-fn ctrl_login(ctrl: &mut CtrlChannel, config: &ConsoleConfig) -> Result<String, String> {
+impl Drop for ConsoleSession {
+    fn drop(&mut self) {
+        self.push_stop.store(true, Ordering::Relaxed);
+        if let Some(pump) = self.push_pump.take() {
+            let _ = pump.join();
+        }
+    }
+}
+
+/// Pumps the PSN push WebSocket for the whole session: pings every 5 s (the
+/// push service drops idle websockets), lets tungstenite answer server pings,
+/// ACKs console OFFERs like chiaki's push thread does, and polls the session
+/// view every 30 s as a diagnostic window into the sessionManager state.
+fn pump_psn_push(
+    mut websocket: reflet_psn::websocket::PsnWebSocket,
+    stop: Arc<AtomicBool>,
+    context: reflet_psn::remote_play::PushContext,
+) {
+    eprintln!("psn: push pump started");
+    let mut last_ping = Instant::now();
+    let mut last_view = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        if last_ping.elapsed() >= Duration::from_secs(5) {
+            if let Err(error) = websocket.send_ping() {
+                eprintln!("psn: push ping failed: {error}");
+                break;
+            }
+            eprintln!("psn: push ping sent");
+            last_ping = Instant::now();
+        }
+        if last_view.elapsed() >= Duration::from_secs(30) {
+            last_view = Instant::now();
+            match reflet_psn::remote_play::session_view_summary(&context) {
+                Ok(summary) => eprintln!("psn: session view {summary}"),
+                Err(error) => eprintln!("psn: session view failed: {error}"),
+            }
+        }
+        match websocket.read() {
+            Ok(Some(frame)) => {
+                if frame.opcode != 1 {
+                    eprintln!(
+                        "psn: push frame opcode={} len={}",
+                        frame.opcode,
+                        frame.payload.len()
+                    );
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&frame.payload).into_owned();
+                match reflet_psn::remote_play::parse_push_notification(&text) {
+                    Some(notification) => {
+                        eprintln!(
+                            "psn: push notification type={} session={:?} action={:?} req={:?}",
+                            notification.data_type,
+                            notification.session_id,
+                            notification.action,
+                            notification.req_id
+                        );
+                        if notification.action.as_deref() == Some("OFFER") {
+                            if let Some(req_id) = notification.req_id {
+                                match reflet_psn::remote_play::ack_session_offer(&context, req_id) {
+                                    Ok(()) => eprintln!("psn: push OFFER {req_id} acked"),
+                                    Err(error) => eprintln!("psn: push OFFER ack failed: {error}"),
+                                }
+                            }
+                        }
+                    }
+                    None => eprintln!("psn: push payload={text}"),
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("psn: push WebSocket ended: {error}");
+                break;
+            }
+        }
+    }
+    websocket.close();
+}
+
+fn ctrl_login(ctrl: &mut dyn reflet_core::ctrl::CtrlLink) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(40);
     let mut heartbeat_seen = false;
     let mut last_heartbeat = Instant::now();
     loop {
-        let message = ctrl.recv(Duration::from_secs(5))?;
+        let message = ctrl.recv(Duration::from_secs(15))?;
         match message.message_type {
             CTRL_HEARTBEAT_REQUEST => {
                 ctrl.send(CTRL_HEARTBEAT_REPLY, &[])?;
@@ -1268,44 +3133,19 @@ fn ctrl_login(ctrl: &mut CtrlChannel, config: &ConsoleConfig) -> Result<String, 
                 last_heartbeat = Instant::now();
             }
             CTRL_LOGIN_PIN_REQUEST => {
-                if config.pin.is_empty() {
-                    return Err(
-                        "console requested a PIN; set REFLET_PIN or pin= in console.conf"
-                            .to_string(),
-                    );
-                }
-                ctrl.send(CTRL_LOGIN_PIN_REPLY, config.pin.as_bytes())?;
+                return Err(
+                    "PIN authentication is disabled; pair the console through PSN.".to_string(),
+                );
             }
             CTRL_LOGIN => {
                 if let Some(state) = message.payload.first() {
                     if *state != 0 {
-                        eprintln!("console: login state {state} (wrong PIN?)");
+                        eprintln!("console: login state {state}");
                     }
                 }
             }
             CTRL_SESSION_ID => {
-                let session_id = parse_session_id(&message.payload).unwrap_or_else(|| {
-                    let seconds = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|duration| duration.as_secs())
-                        .unwrap_or(0);
-                    let random = random_bytes(48).unwrap_or_default();
-                    let fallback = format!("{seconds}{}", base64_encode(&random));
-                    eprintln!("console: invalid SESSION_ID, fallback={fallback}");
-                    fallback
-                });
-                ctrl.send(0x13, &[0x00, 0x40, 0x00])?;
-                ctrl.send(
-                    0x11,
-                    &[
-                        0xa0, 0xab, 0x51, 0xbd, 0xd1, 0x7e, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
-                        0xff, 0x00, 0x00,
-                    ],
-                )?;
-                ctrl.send(0x36, &[0x00, 0x01, 0x01, 0x59])?;
-                ctrl.send(0x36, &[0x00, 0x01, 0x01, 0x59])?;
-                ctrl.send(0x910, &[0x00, 0x00, 0x00, 0x00])?;
-                return Ok(session_id);
+                return apply_session_id(ctrl, &message.payload);
             }
             _ => {}
         }
@@ -1315,6 +3155,103 @@ fn ctrl_login(ctrl: &mut CtrlChannel, config: &ConsoleConfig) -> Result<String, 
         }
         if Instant::now() > deadline {
             return Err("SESSION_ID timed out".to_string());
+        }
+    }
+}
+
+fn apply_session_id(
+    ctrl: &mut dyn reflet_core::ctrl::CtrlLink,
+    payload: &[u8],
+) -> Result<String, String> {
+    if let Some(first) = payload.first() {
+        if *first != 0x4a {
+            eprintln!(
+                "console: ctrl SESSION_ID marker {first:#x} payload={:02x?} (chiaki behavior)",
+                payload
+            );
+        }
+    }
+    let session_id = parse_session_id(payload).unwrap_or_else(|| {
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let random = random_bytes(48).unwrap_or_default();
+        let fallback = format!("{seconds}{}", base64_encode(&random));
+        eprintln!("console: ctrl SESSION_ID unusable; fallback chiaki={fallback}");
+        fallback
+    });
+    ctrl.send(0x13, &[0x00, 0x40, 0x00])?;
+    ctrl.send(
+        0x11,
+        &[
+            0xa0, 0xab, 0x51, 0xbd, 0xd1, 0x7e, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+            0x00,
+        ],
+    )?;
+    ctrl.send(0x36, &[0x00, 0x01, 0x01, 0x59])?;
+    ctrl.send(0x36, &[0x00, 0x01, 0x01, 0x59])?;
+    ctrl.send(0x910, &[0x00, 0x00, 0x00, 0x00])?;
+    Ok(session_id)
+}
+
+fn ctrl_login_psn(ctrl: &mut dyn reflet_core::ctrl::CtrlLink) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let message = ctrl.recv(Duration::from_secs(15))?;
+        match message.message_type {
+            CTRL_HEARTBEAT_REQUEST => {
+                ctrl.send(CTRL_HEARTBEAT_REPLY, &[])?;
+            }
+            CTRL_LOGIN_PIN_REQUEST => {
+                return Err(
+                    "PIN authentication is disabled; pair the console through PSN.".to_string(),
+                );
+            }
+            CTRL_LOGIN => {
+                let state = message.payload.first().copied().unwrap_or(0);
+                if state != 0 {
+                    // state 2 is not defined in chiaki: log the
+                    // whole payload so the console-side reason is visible
+                    eprintln!(
+                        "console: PSN login state {state} payload={:02x?}",
+                        message.payload
+                    );
+                } else {
+                    return Ok(());
+                }
+            }
+            CTRL_SESSION_ID => {
+                eprintln!("console: early PSN SESSION_ID before DATA punch");
+            }
+            _ => {}
+        }
+        if Instant::now() > deadline {
+            return Err("PSN CTRL login timed out".into());
+        }
+    }
+}
+
+fn wait_ctrl_session_id(ctrl: &mut dyn reflet_core::ctrl::CtrlLink) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let message = ctrl.recv(Duration::from_secs(15))?;
+        match message.message_type {
+            CTRL_HEARTBEAT_REQUEST => {
+                ctrl.send(CTRL_HEARTBEAT_REPLY, &[])?;
+            }
+            CTRL_LOGIN_PIN_REQUEST => {
+                return Err(
+                    "PIN authentication is disabled; pair the console through PSN.".to_string(),
+                );
+            }
+            CTRL_SESSION_ID => {
+                return apply_session_id(ctrl, &message.payload);
+            }
+            _ => {}
+        }
+        if Instant::now() > deadline {
+            return Err("PSN SESSION_ID timed out".into());
         }
     }
 }
@@ -1336,22 +3273,33 @@ pub fn probe_console() -> Result<(), String> {
 pub fn run_console_stream() -> Result<(), String> {
     let config = load_console_config()?;
     let sink = FrameSink::new();
+    let (controls, audio_commands) = reflet_core::stream_controls::StreamControls::channel();
     let mut session = ConsoleSession::connect(config.clone(), sink.clone())?;
+    session.set_controls(Arc::clone(&controls), audio_commands);
     eprintln!(
         "console: session {} ready on {}",
         session.session_id(),
         session.host()
     );
+    let levels = AudioLevels::default();
+    levels.set_volume(f32::from(config.volume) / 100.0);
+    levels.set_muted(config.muted);
     let stop = Arc::new(AtomicBool::new(false));
     let worker = {
         let stop = Arc::clone(&stop);
-        std::thread::spawn(move || session.run(&stop))
+        let levels = levels.clone();
+        std::thread::spawn(move || {
+            let result = session.run_with_levels(&stop, levels);
+            stop.store(true, Ordering::Relaxed);
+            result
+        })
     };
-    let label = format!("HEVC · {}", config.host);
-    let result = reflet_stream_window::open_window_with_label_and_stop(
+    let result = reflet_stream_window::open_window_with_label_and_stop_and_levels(
         sink,
-        &label,
+        "",
         Some(Arc::clone(&stop)),
+        levels,
+        Some(controls),
     );
     stop.store(true, Ordering::Relaxed);
     match worker.join() {
@@ -1369,7 +3317,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_legacy_console_config() {
+    fn parses_console_config() {
         let text = "host=192.168.1.171\nregist_key=00112233445566778899aabbccddeeff\nrp_key=ffeeddccbbaa99887766554433221100\nwidth=1280\nheight=720\nfps=30\nhdr=0\nbitrate_kbps=15000\n";
         let config = parse_console_config(text).expect("config");
         assert_eq!(config.host, "192.168.1.171");
@@ -1380,6 +3328,38 @@ mod tests {
         assert_eq!(config.mode.fps, 30);
         assert!(!config.mode.hdr);
         assert_eq!(config.mode.max_bitrate_kbps, 15_000);
+    }
+
+    #[test]
+    fn a_repair_unit_alone_does_not_break_the_next_frame() {
+        let mut assembler = FrameAssembler::default();
+        let packet = |unit_index: u16, total: u16, fec: u16| AvPacket {
+            is_video: true,
+            uses_nalu_info: false,
+            is_haptics: false,
+            packet_index: 0,
+            frame_index: 3,
+            unit_index,
+            units_in_frame_total: total,
+            units_in_frame_fec: fec,
+            codec: 1,
+            key_pos_low: 0,
+            word_at_0x18: 0,
+            adaptive_stream_index: 0,
+            byte_at_0x2c: 0,
+            payload: &[],
+        };
+        assert!(assembler
+            .push(&packet(2, 3, 1), &[0x00, 0x02, 0xff, 0xff])
+            .is_none());
+        assert!(assembler.take_failed());
+        assert!(assembler
+            .push(&packet(0, 3, 1), &[0x00, 0x02, 0xaa, 0xbb])
+            .is_none());
+        let frame = assembler
+            .push(&packet(1, 3, 1), &[0x00, 0x01, 0xcc])
+            .expect("frame");
+        assert_eq!(frame.data, vec![0xaa, 0xbb, 0xcc]);
     }
 
     #[test]
@@ -1407,6 +3387,53 @@ mod tests {
         let frame = assembler
             .push(&packet(1), &[0x00, 0x01, 0xcc])
             .expect("frame");
-        assert_eq!(frame, vec![0xaa, 0xbb, 0xcc]);
+        assert_eq!(frame.data, vec![0xaa, 0xbb, 0xcc]);
+    }
+
+    #[test]
+    fn fec_recovers_a_missing_source_unit() {
+        let source0 = [0x00, 0x02, 0xaa, 0xbb];
+        let source1 = [0x00, 0x02, 0xcc, 0xdd];
+        let parity = {
+            let mut buffer = vec![0_u8; 3 * 16];
+            buffer[..source0.len()].copy_from_slice(&source0);
+            buffer[16..16 + source1.len()].copy_from_slice(&source1);
+            fec::encode(&mut buffer, 6, 16, 2, 1).expect("fec encode");
+            buffer[32..38].to_vec()
+        };
+        let packet = |unit_index: u16| AvPacket {
+            is_video: true,
+            uses_nalu_info: false,
+            is_haptics: false,
+            packet_index: 0,
+            frame_index: 9,
+            unit_index,
+            units_in_frame_total: 3,
+            units_in_frame_fec: 1,
+            codec: 1,
+            key_pos_low: 0,
+            word_at_0x18: 0,
+            adaptive_stream_index: 0,
+            byte_at_0x2c: 0,
+            payload: &[],
+        };
+        let mut assembler = FrameAssembler::default();
+        assert!(assembler.push(&packet(0), &source0).is_none());
+        let frame = assembler
+            .push(&packet(2), &parity)
+            .expect("FEC-recovered frame");
+        assert!(frame.recovered);
+        assert_eq!(frame.data, vec![0xaa, 0xbb, 0xcc, 0xdd]);
+        assert_eq!(frame.units_received, 2);
+        assert_eq!(frame.units_expected, 3);
+    }
+
+    #[test]
+    fn detects_hevc_irap_access_units() {
+        let idr = [0, 0, 0, 1, 19 << 1, 0xaa];
+        let delta = [0, 0, 1, 1 << 1, 0xbb];
+        assert!(is_hevc_keyframe(&idr));
+        assert!(!is_hevc_keyframe(&delta));
+        assert!(!is_hevc_keyframe(&[]));
     }
 }

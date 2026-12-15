@@ -121,10 +121,18 @@ impl TcpClient {
             }
             let _ = self.stream.set_read_timeout(Some(remaining));
             let mut buffer = [0_u8; 4096];
-            let read = self
-                .stream
-                .read(&mut buffer)
-                .map_err(|error| format!("socket read failed: {error}"))?;
+            let read = match self.stream.read(&mut buffer) {
+                Ok(read) => read,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(format!("socket read failed: {error}")),
+            };
             if read == 0 {
                 return Err("console closed the connection".to_string());
             }
@@ -132,8 +140,11 @@ impl TcpClient {
         }
     }
 
-    /// Reads exactly `count` bytes within the timeout.
+    /// Reads exactly `count` bytes within the timeout. A zero timeout is
+    /// treated as a short poll so callers can drain a socket without blocking
+    /// for a full message.
     pub fn recv_exact(&mut self, count: usize, timeout: Duration) -> Result<Vec<u8>, String> {
+        let timeout = timeout.max(Duration::from_millis(1));
         let deadline = Instant::now() + timeout;
         let mut data = Vec::with_capacity(count);
         while data.len() < count {
@@ -144,10 +155,18 @@ impl TcpClient {
             let _ = self.stream.set_read_timeout(Some(remaining));
             let mut buffer = [0_u8; 1024];
             let wanted = (count - data.len()).min(buffer.len());
-            let read = self
-                .stream
-                .read(&mut buffer[..wanted])
-                .map_err(|error| format!("socket read failed: {error}"))?;
+            let read = match self.stream.read(&mut buffer[..wanted]) {
+                Ok(read) => read,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(format!("socket read failed: {error}")),
+            };
             if read == 0 {
                 return Err("console closed the connection".to_string());
             }
