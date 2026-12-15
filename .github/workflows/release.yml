@@ -18,6 +18,8 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: macos-latest
             target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
@@ -50,6 +52,18 @@ jobs:
             cp "target/${{ matrix.target }}/release/reflet-ui.exe" dist/
             (cd dist && 7z a "../${NAME}.zip" reflet.exe reflet-ui.exe >/dev/null)
             sha256sum "${NAME}.zip" > "${NAME}.zip.sha256"
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            cp "target/${{ matrix.target }}/release/reflet" dist/
+            cp "target/${{ matrix.target }}/release/reflet-ui" dist/
+            tar -czf "${NAME}.tar.gz" -C dist reflet reflet-ui
+            shasum -a 256 "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"
+            REFLET_TARGET="${{ matrix.target }}" \
+              REFLET_SKIP_BUILD=1 \
+              REFLET_APP_PATH="$PWD/dist/Reflet.app" \
+              REFLET_DMG_PATH="$PWD/${NAME}.dmg" \
+              REFLET_BUNDLE_VERSION="$VERSION" \
+              ./scripts/package_macos.sh
+            shasum -a 256 "${NAME}.dmg" > "${NAME}.dmg.sha256"
           else
             cp "target/${{ matrix.target }}/release/reflet" dist/
             cp "target/${{ matrix.target }}/release/reflet-ui" dist/
@@ -64,6 +78,8 @@ jobs:
             reflet-*.tar.gz.sha256
             reflet-*.zip
             reflet-*.zip.sha256
+            reflet-*.dmg
+            reflet-*.dmg.sha256
           if-no-files-found: error
 
   publish:
