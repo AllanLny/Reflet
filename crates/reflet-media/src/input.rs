@@ -171,6 +171,7 @@ impl GilrsGamepadInput {
     }
 }
 
+/// Gamepad backend used on non-macOS platforms (gilrs).
 #[cfg(not(target_os = "macos"))]
 pub type GamepadInput = GilrsGamepadInput;
 
