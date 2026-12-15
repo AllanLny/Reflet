@@ -54,6 +54,10 @@ pub enum ChunkType {
     InitAck = 2,
     /// Data ack.
     DataAck = 3,
+    /// SCTP path keepalive heartbeat.
+    Heartbeat = 4,
+    /// SCTP path keepalive heartbeat ack.
+    HeartbeatAck = 5,
     /// Cookie.
     Cookie = 0xa,
     /// Cookie ack.
@@ -150,6 +154,8 @@ pub fn decode_message_header(datagram: &[u8]) -> Option<MessageHeader> {
             1 => ChunkType::Init,
             2 => ChunkType::InitAck,
             3 => ChunkType::DataAck,
+            4 => ChunkType::Heartbeat,
+            5 => ChunkType::HeartbeatAck,
             0xa => ChunkType::Cookie,
             0xb => ChunkType::CookieAck,
             _ => return None,
@@ -309,6 +315,65 @@ pub fn parse_av_packet(datagram: &[u8], v12: bool) -> Option<AvPacket<'_>> {
         adaptive_stream_index,
         byte_at_0x2c,
         payload: av,
+    })
+}
+
+/// Header fields of a v7 AV packet, as matched by chiaki's senkusha pong
+/// and MTU response callbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AvPingHeader {
+    /// Whether this is a video packet.
+    pub is_video: bool,
+    /// Frame index.
+    pub frame_index: u16,
+    /// Unit index within the frame.
+    pub unit_index: u16,
+    /// Random tag carried at offset 0x16.
+    pub tag: u32,
+}
+
+/// Formats a v7 AV ping packet (chiaki senkusha.c): codec 0xff, no NALU info,
+/// the tag at header offset 0x16, zero padded to `total_size`.
+pub fn format_v7_av_ping(
+    frame_index: u16,
+    unit_index: u16,
+    tag: u32,
+    total_size: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(total_size);
+    out.push(PacketType::Audio as u8);
+    out.extend_from_slice(&0_u16.to_be_bytes());
+    out.extend_from_slice(&frame_index.to_be_bytes());
+    let units_total: u32 = 0x800;
+    let word = ((unit_index as u32) << 0x15) | (((units_total - 1) & 0x7ff) << 0xa);
+    out.extend_from_slice(&word.to_be_bytes());
+    out.push(0xff);
+    out.extend_from_slice(&0_u32.to_be_bytes());
+    out.extend_from_slice(&0_u32.to_be_bytes());
+    out.extend_from_slice(&0_u32.to_be_bytes());
+    out.extend_from_slice(&tag.to_be_bytes());
+    out.resize(total_size, 0);
+    out
+}
+
+/// Parses the header of a v7 AV packet for senkusha pong matching.
+pub fn parse_v7_av_ping_header(datagram: &[u8]) -> Option<AvPingHeader> {
+    if datagram.len() < 0x1a {
+        return None;
+    }
+    let packet_type = PacketType::from_base(datagram[0])?;
+    if packet_type != PacketType::Video && packet_type != PacketType::Audio {
+        return None;
+    }
+    let frame_index = be16(&datagram[3..]);
+    let packed = be32(&datagram[5..]);
+    let unit_index = ((packed >> 0x15) & 0xffff) as u16;
+    let tag = be32(&datagram[0x16..]);
+    Some(AvPingHeader {
+        is_video: packet_type == PacketType::Video,
+        frame_index,
+        unit_index,
+        tag,
     })
 }
 

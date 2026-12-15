@@ -16,3 +16,8 @@ glyphon = "0.8"
 pollster = "0.4"
 wgpu = "24"
 winit = "0.30"
+egui = "0.31"
+egui-wgpu = "0.31"
+egui-winit = "0.31"
+egui_extras = { version = "0.31", features = ["svg", "image"] }
+cpal = "0.18"

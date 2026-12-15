@@ -6,23 +6,76 @@
 //! a [`FrameSink`]; the window keeps the latest one, uploads it as a texture
 //! and draws it as a letterboxed fullscreen quad.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use cpal::traits::HostTrait;
+use egui::{Color32, FontData, FontDefinitions, FontFamily, Stroke};
 use glyphon::{
     Attrs, Buffer as TextBuffer, Cache, Color, Family, FontSystem, Metrics, Resolution, Shaping,
     SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
 };
-use reflet_core::video_frame::VideoFrame;
+use reflet_core::audio_levels::AudioLevels;
+use reflet_core::stream_controls::{InputDeviceInfo, StreamControls};
+use reflet_core::video_frame::{PixelFormat, VideoFrame};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::Key;
-use winit::window::{Window, WindowId};
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{Fullscreen, Window, WindowId};
 
 const SHADER: &str = include_str!("shader.wgsl");
 const HUD_SHADER: &str = include_str!("hud.wgsl");
 const FRAME_BYTES_PER_ROW_ALIGNMENT: u32 = 256;
+const SPACE_GROTESK: &[u8] = include_bytes!("../assets/space-grotesk.ttf");
+const PLUS_JAKARTA: &[u8] = include_bytes!("../assets/plus-jakarta-sans.ttf");
+const ACCENT: Color32 = Color32::from_rgb(37, 99, 235);
+const PANEL: Color32 = Color32::from_rgba_premultiplied(9, 9, 10, 150);
+const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
+const TEXT: Color32 = Color32::from_rgb(244, 244, 245);
+
+fn configure_egui(ctx: &egui::Context) {
+    // SVG icons (lucide) and the PlayStation logo render through egui_extras.
+    egui_extras::install_image_loaders(ctx);
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "plus-jakarta".to_string(),
+        FontData::from_static(PLUS_JAKARTA).into(),
+    );
+    fonts.font_data.insert(
+        "space-grotesk".to_string(),
+        FontData::from_static(SPACE_GROTESK).into(),
+    );
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "plus-jakarta".to_string());
+    fonts.families.insert(
+        FontFamily::Name("display".into()),
+        vec!["space-grotesk".to_string()],
+    );
+    ctx.set_fonts(fonts);
+
+    let mut style = (*ctx.style()).clone();
+    style.visuals = egui::Visuals::dark();
+    style.visuals.panel_fill = Color32::TRANSPARENT;
+    style.visuals.window_fill = PANEL;
+    style.visuals.extreme_bg_color = Color32::from_rgba_unmultiplied(255, 255, 255, 8);
+    style.visuals.selection.bg_fill = ACCENT;
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, TEXT);
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
+    style.visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, HAIRLINE);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 20);
+    style.visuals.widgets.hovered.bg_stroke =
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36));
+    style.visuals.widgets.active.bg_fill = ACCENT;
+    style.spacing.item_spacing = egui::vec2(9.0, 8.0);
+    style.spacing.button_padding = egui::vec2(11.0, 6.0);
+    ctx.set_style(style);
+}
 
 /// Control surface used by the Dioxus app to drive the stream window.
 pub trait StreamSurface {
@@ -39,10 +92,14 @@ impl StreamSurface for NativeStreamWindow {
     }
 }
 
+type FrameWaker = Box<dyn Fn() + Send + Sync>;
+
 /// Latest-wins frame queue shared with the decoder.
 #[derive(Clone, Default)]
 pub struct FrameSink {
     frame: Arc<Mutex<Option<VideoFrame>>>,
+    generation: Arc<AtomicU64>,
+    waker: Arc<Mutex<Option<FrameWaker>>>,
 }
 
 impl FrameSink {
@@ -51,16 +108,34 @@ impl FrameSink {
         Self::default()
     }
 
+    /// Sets the callback invoked after a frame is published to wake the window.
+    pub fn set_waker(&self, waker: FrameWaker) {
+        if let Ok(mut slot) = self.waker.lock() {
+            *slot = Some(waker);
+        }
+    }
+
     /// Publishes a frame, replacing any frame not yet presented.
     pub fn publish(&self, frame: VideoFrame) {
         if let Ok(mut slot) = self.frame.lock() {
             *slot = Some(frame);
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+        if let Ok(waker) = self.waker.lock() {
+            if let Some(waker) = waker.as_ref() {
+                waker();
+            }
         }
     }
 
     /// Takes the newest frame, if any.
     pub fn take_latest(&self) -> Option<VideoFrame> {
         self.frame.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    /// Monotonic counter incremented for every published frame.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 }
 
@@ -69,6 +144,7 @@ struct FrameTexture {
     bind_group: wgpu::BindGroup,
     width: u32,
     height: u32,
+    format: wgpu::TextureFormat,
 }
 
 struct Gpu {
@@ -83,6 +159,8 @@ struct Gpu {
     texture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     frame: Option<FrameTexture>,
+    staging: Vec<u8>,
+    egui_renderer: egui_wgpu::Renderer,
 }
 
 /// Text overlay with live presentation statistics.
@@ -99,9 +177,13 @@ struct Hud {
     video_height: u32,
     frames: u32,
     last_update: Instant,
+    last_present: Option<Instant>,
+    intervals_short: u32,
+    intervals_long: u32,
     fps: f32,
     label: String,
     text: String,
+    dirty: bool,
 }
 
 impl Hud {
@@ -135,9 +217,13 @@ impl Hud {
             video_height: 0,
             frames: 0,
             last_update: Instant::now(),
+            last_present: None,
+            intervals_short: 0,
+            intervals_long: 0,
             fps: 0.0,
             label,
             text: String::new(),
+            dirty: true,
         };
         hud.refresh_text();
         hud
@@ -152,6 +238,7 @@ impl Hud {
                 Some(width as f32),
                 Some(height as f32),
             );
+            self.dirty = true;
         }
     }
 
@@ -165,11 +252,34 @@ impl Hud {
 
     fn tick(&mut self) {
         self.frames += 1;
-        let elapsed = self.last_update.elapsed();
+        let now = Instant::now();
+        if let Some(previous) = self.last_present {
+            let interval = now.duration_since(previous);
+            if interval < Duration::from_millis(12) {
+                self.intervals_short += 1;
+            } else if interval > Duration::from_millis(20) {
+                self.intervals_long += 1;
+            }
+        }
+        self.last_present = Some(now);
+        let elapsed = now.duration_since(self.last_update);
         if elapsed >= Duration::from_millis(500) {
-            self.fps = self.frames as f32 / elapsed.as_secs_f32();
+            let measured = self.frames as f32 / elapsed.as_secs_f32();
+            self.fps = if self.fps == 0.0 {
+                measured
+            } else {
+                self.fps * 0.8 + measured * 0.2
+            };
             self.frames = 0;
-            self.last_update = Instant::now();
+            self.last_update = now;
+            if std::env::var_os("REFLET_STREAM_TRACE").is_some() {
+                eprintln!(
+                    "stream-window: presented {:.1} fps (measured {:.1}, short={} long={})",
+                    self.fps, measured, self.intervals_short, self.intervals_long
+                );
+            }
+            self.intervals_short = 0;
+            self.intervals_long = 0;
             self.refresh_text();
         }
     }
@@ -196,10 +306,14 @@ impl Hud {
                 Attrs::new().family(Family::Monospace),
                 Shaping::Advanced,
             );
+            self.dirty = true;
         }
     }
 
     fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if !self.dirty {
+            return;
+        }
         self.viewport.update(
             queue,
             Resolution {
@@ -231,8 +345,315 @@ impl Hud {
             &mut self.swash_cache,
         ) {
             eprintln!("hud: {error}");
+        } else {
+            self.dirty = false;
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverlayAction {
+    ToggleFullscreen,
+    Close,
+}
+
+/// Intents collected by one overlay frame, applied after the egui pass.
+#[derive(Default)]
+struct OverlayIntents {
+    mute: bool,
+    ps: bool,
+    action: Option<OverlayAction>,
+    audio_device: Option<String>,
+    controller: Option<String>,
+}
+
+/// Read-only view of the state the bar renders.
+struct OverlayBar<'a> {
+    muted: bool,
+    fullscreen: bool,
+    has_controls: bool,
+    audio_devices: &'a [String],
+    audio_device: Option<&'a str>,
+    controller_devices: &'a [InputDeviceInfo],
+    controller_request: Option<&'a str>,
+}
+
+impl OverlayBar<'_> {
+    fn show(&self, ctx: &egui::Context, volume: &mut f32, intents: &mut OverlayIntents) -> bool {
+        let area = egui::Area::new(egui::Id::new("reflet-controls"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -22.0))
+            .interactable(true);
+        let response = area.show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(PANEL)
+                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                .corner_radius(14)
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().interact_size.y = 26.0;
+                        if ps_button(ui).clicked() {
+                            intents.ps = true;
+                        }
+                        ui.separator();
+                        let volume_icon = if self.muted {
+                            svg_image("volume-x", ICON_VOLUME_MUTED)
+                        } else {
+                            svg_image("volume-2", ICON_VOLUME)
+                        };
+                        if icon_button(ui, "Mute (M)", volume_icon).clicked() {
+                            intents.mute = true;
+                        }
+                        ui.spacing_mut().slider_width = 110.0;
+                        ui.add(
+                            egui::Slider::new(volume, 0.0..=100.0)
+                                .show_value(false)
+                                .trailing_fill(true),
+                        );
+                        ui.separator();
+                        if self.has_controls {
+                            audio_combo(ui, self.audio_devices, self.audio_device, intents);
+                            controller_combo(
+                                ui,
+                                self.controller_devices,
+                                self.controller_request,
+                                intents,
+                            );
+                            ui.separator();
+                        }
+                        let fullscreen_icon = if self.fullscreen {
+                            svg_image("minimize-2", ICON_FULLSCREEN_EXIT)
+                        } else {
+                            svg_image("maximize-2", ICON_FULLSCREEN_ENTER)
+                        };
+                        if icon_button(ui, "Fullscreen (F)", fullscreen_icon).clicked() {
+                            intents.action = Some(OverlayAction::ToggleFullscreen);
+                        }
+                        if icon_button(ui, "Stop the stream", svg_image("close", ICON_CLOSE))
+                            .clicked()
+                        {
+                            intents.action = Some(OverlayAction::Close);
+                        }
+                    });
+                });
+        });
+        response.response.hovered()
+    }
+}
+
+/// Builds the egui overlay frame and applies its intents to the session
+/// handles; returns the pieces the GPU pass needs.
+fn overlay_frame(
+    app: &mut StreamApp,
+) -> Option<(
+    egui::TexturesDelta,
+    Vec<egui::epaint::ClippedPrimitive>,
+    f32,
+)> {
+    app.refresh_audio_devices();
+    let controller_devices = app
+        .controls
+        .as_ref()
+        .map(|controls| controls.input.devices())
+        .unwrap_or_default();
+    let controller_request = app
+        .controls
+        .as_ref()
+        .and_then(|controls| controls.input.requested());
+    let audio_devices = app.audio_devices.clone();
+    let audio_device = app.audio_device.clone();
+    let has_controls = app.controls.is_some();
+    let fullscreen = app.fullscreen;
+    let muted = app.levels.muted();
+    let mut volume = app.levels.volume() * 100.0;
+    let mut intents = OverlayIntents::default();
+    let mut hovered = false;
+
+    let window = app.window.clone()?;
+    let egui_state = app.egui_state.as_mut()?;
+    let raw = egui_state.take_egui_input(window.as_ref());
+    let egui_ctx = app.egui_ctx.clone();
+    let bar = OverlayBar {
+        muted,
+        fullscreen,
+        has_controls,
+        audio_devices: &audio_devices,
+        audio_device: audio_device.as_deref(),
+        controller_devices: &controller_devices,
+        controller_request: controller_request.as_deref(),
+    };
+    let mut output = egui_ctx.run(raw, |ctx| {
+        hovered = bar.show(ctx, &mut volume, &mut intents);
+    });
+    egui_state.handle_platform_output(window.as_ref(), output.platform_output.clone());
+    app.controls_hovered = hovered;
+    app.levels.set_volume(volume / 100.0);
+    if intents.mute {
+        app.levels.set_muted(!muted);
+    }
+    if intents.ps {
+        if let Some(controls) = &app.controls {
+            controls.buttons.press(reflet_core::feedback::PS);
+        }
+    }
+    if let Some(device) = intents.audio_device {
+        app.audio_device = if device.is_empty() {
+            None
+        } else {
+            Some(device.clone())
+        };
+        if let Some(controls) = &app.controls {
+            controls.audio.set_device(device);
+        }
+    }
+    if let Some(device) = intents.controller {
+        if let Some(controls) = &app.controls {
+            controls.input.set_requested(if device.is_empty() {
+                None
+            } else {
+                Some(device)
+            });
+        }
+    }
+    match intents.action {
+        Some(OverlayAction::ToggleFullscreen) => app.toggle_fullscreen(),
+        Some(OverlayAction::Close) => app.close_requested = true,
+        None => {}
+    }
+    let pixels_per_point = window.scale_factor() as f32;
+    let primitives = egui_ctx.tessellate(std::mem::take(&mut output.shapes), pixels_per_point);
+    Some((output.textures_delta, primitives, pixels_per_point))
+}
+
+impl StreamApp {
+    /// Refreshes the cached output device list every few seconds.
+    fn refresh_audio_devices(&mut self) {
+        if self.audio_devices_at.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.audio_devices_at = Instant::now();
+        let host = cpal::default_host();
+        let mut devices = Vec::new();
+        if let Ok(list) = host.output_devices() {
+            for device in list {
+                devices.push(device.to_string());
+            }
+        }
+        self.audio_devices = devices;
+    }
+}
+
+const ICON_VOLUME: &[u8] = include_bytes!("../assets/icons/volume-2.svg");
+const ICON_VOLUME_MUTED: &[u8] = include_bytes!("../assets/icons/volume-x.svg");
+const ICON_FULLSCREEN_ENTER: &[u8] = include_bytes!("../assets/icons/maximize-2.svg");
+const ICON_FULLSCREEN_EXIT: &[u8] = include_bytes!("../assets/icons/minimize-2.svg");
+const ICON_CLOSE: &[u8] = include_bytes!("../assets/icons/x.svg");
+const ICON_PLAYSTATION: &[u8] = include_bytes!("../assets/icons/playstation.svg");
+
+/// Builds an egui image from embedded SVG bytes (rendered by egui_extras).
+fn svg_image(name: &'static str, bytes: &'static [u8]) -> egui::Image<'static> {
+    egui::Image::new(egui::ImageSource::Bytes {
+        uri: format!("bytes:///{name}.svg").into(),
+        bytes: egui::load::Bytes::Static(bytes),
+    })
+}
+
+/// Round PlayStation button, like the one on the controller.
+fn ps_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(30.0, 26.0), egui::Sense::click());
+    let painter = ui.painter_at(rect);
+    let center = rect.center();
+    let radius = rect.height() * 0.5;
+    painter.circle_filled(
+        center,
+        radius,
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+    );
+    painter.circle_stroke(center, radius, Stroke::new(1.0_f32, HAIRLINE));
+    let logo = svg_image("playstation", ICON_PLAYSTATION)
+        .fit_to_exact_size(egui::vec2(13.0, 13.0))
+        .tint(TEXT);
+    logo.paint_at(
+        ui,
+        egui::Rect::from_center_size(center, egui::vec2(13.0, 13.0)),
+    );
+    response.on_hover_text("PlayStation button")
+}
+
+/// A small lucide icon button, uniformly sized so the bar stays aligned.
+fn icon_button(ui: &mut egui::Ui, tooltip: &str, icon: egui::Image<'static>) -> egui::Response {
+    let image = icon.fit_to_exact_size(egui::vec2(16.0, 16.0)).tint(TEXT);
+    let button =
+        egui::Button::image(image).fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 8));
+    ui.add_sized(egui::vec2(30.0, 26.0), button)
+        .on_hover_text(tooltip)
+}
+
+/// Audio output picker.
+fn audio_combo(
+    ui: &mut egui::Ui,
+    devices: &[String],
+    current: Option<&str>,
+    intents: &mut OverlayIntents,
+) {
+    let selected = current.unwrap_or("");
+    let label = if selected.is_empty() {
+        "Default output".to_string()
+    } else {
+        selected.to_string()
+    };
+    egui::ComboBox::from_id_salt("reflet-audio-device")
+        .width(150.0)
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(selected.is_empty(), "Default output")
+                .clicked()
+            {
+                intents.audio_device = Some(String::new());
+            }
+            for device in devices {
+                if ui
+                    .selectable_label(device == selected, device.as_str())
+                    .clicked()
+                {
+                    intents.audio_device = Some(device.clone());
+                }
+            }
+        });
+}
+
+/// Controller picker; "Automatic" keeps the USB-preferred default.
+fn controller_combo(
+    ui: &mut egui::Ui,
+    devices: &[InputDeviceInfo],
+    current: Option<&str>,
+    intents: &mut OverlayIntents,
+) {
+    let selected = current.unwrap_or("");
+    let label = if selected.is_empty() {
+        "Automatic controller".to_string()
+    } else {
+        selected.to_string()
+    };
+    egui::ComboBox::from_id_salt("reflet-controller")
+        .width(150.0)
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(selected.is_empty(), "Automatic")
+                .clicked()
+            {
+                intents.controller = Some(String::new());
+            }
+            for device in devices {
+                let text = format!("{} · {}", device.name, device.transport);
+                if ui.selectable_label(device.name == selected, text).clicked() {
+                    intents.controller = Some(device.name.clone());
+                }
+            }
+        });
 }
 
 struct StreamApp {
@@ -244,6 +665,28 @@ struct StreamApp {
     hud_visible: bool,
     hud_label: String,
     error: Option<String>,
+    levels: AudioLevels,
+    egui_ctx: egui::Context,
+    egui_state: Option<egui_winit::State>,
+    controls_visible: bool,
+    controls_hovered: bool,
+    last_activity: Instant,
+    fullscreen: bool,
+    close_requested: bool,
+    modifiers: ModifiersState,
+    last_click: Option<Instant>,
+    last_drawn_generation: u64,
+    last_redraw_generation: u64,
+    render_count: u64,
+    upload_count: u64,
+    upload_ns: u64,
+    acquire_ns: u64,
+    submit_ns: u64,
+    summary_at: Instant,
+    controls: Option<Arc<StreamControls>>,
+    audio_devices: Vec<String>,
+    audio_devices_at: Instant,
+    audio_device: Option<String>,
 }
 
 impl StreamApp {
@@ -251,7 +694,11 @@ impl StreamApp {
         sink: FrameSink,
         hud_label: String,
         stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+        levels: AudioLevels,
+        controls: Option<Arc<StreamControls>>,
     ) -> Self {
+        let egui_ctx = egui::Context::default();
+        configure_egui(&egui_ctx);
         Self {
             window: None,
             gpu: None,
@@ -261,6 +708,28 @@ impl StreamApp {
             hud_visible: std::env::var("REFLET_HUD").map_or(true, |value| value != "0"),
             hud_label,
             error: None,
+            levels,
+            egui_ctx,
+            egui_state: None,
+            controls_visible: true,
+            controls_hovered: false,
+            last_activity: Instant::now(),
+            fullscreen: false,
+            close_requested: false,
+            modifiers: ModifiersState::empty(),
+            last_click: None,
+            last_drawn_generation: 0,
+            last_redraw_generation: 0,
+            render_count: 0,
+            upload_count: 0,
+            upload_ns: 0,
+            acquire_ns: 0,
+            submit_ns: 0,
+            summary_at: Instant::now(),
+            controls,
+            audio_devices: Vec::new(),
+            audio_devices_at: Instant::now() - Duration::from_secs(10),
+            audio_device: None,
         }
     }
 
@@ -269,7 +738,8 @@ impl StreamApp {
             event_loop
                 .create_window(
                     Window::default_attributes()
-                        .with_title("Reflet — Stream")
+                        .with_title("REFLET — Stream")
+                        .with_active(true)
                         .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0)),
                 )
                 .map_err(|error| format!("window creation failed: {error}"))?,
@@ -288,15 +758,31 @@ impl StreamApp {
                 .map_err(|error| format!("device creation failed: {error}"))?;
         let caps = surface.get_capabilities(&adapter);
         let size = window.inner_size();
+        let present_mode = match std::env::var("REFLET_PRESENT_MODE").as_deref() {
+            Ok("fifo") => wgpu::PresentMode::Fifo,
+            Ok("immediate") if caps.present_modes.contains(&wgpu::PresentMode::Immediate) => {
+                wgpu::PresentMode::Immediate
+            }
+            Ok("auto") if caps.present_modes.contains(&wgpu::PresentMode::AutoNoVsync) => {
+                wgpu::PresentMode::AutoNoVsync
+            }
+            _ if caps.present_modes.contains(&wgpu::PresentMode::AutoNoVsync) => {
+                wgpu::PresentMode::AutoNoVsync
+            }
+            _ if caps.present_modes.contains(&wgpu::PresentMode::Immediate) => {
+                wgpu::PresentMode::Immediate
+            }
+            _ => wgpu::PresentMode::Fifo,
+        };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: caps.formats[0],
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &config);
 
@@ -433,9 +919,23 @@ impl StreamApp {
             config.height,
             self.hud_label.clone(),
         );
+        let egui_state = egui_winit::State::new(
+            self.egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            window.as_ref(),
+            Some(window.scale_factor() as f32),
+            None,
+            Some(device.limits().max_texture_dimension_2d as usize),
+        );
+        let egui_renderer = egui_wgpu::Renderer::new(&device, config.format, None, 1, false);
+        window.set_cursor_visible(true);
 
-        self.window = Some(window);
+        self.window = Some(window.clone());
         self.hud = Some(hud);
+        self.egui_state = Some(egui_state);
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
         self.gpu = Some(Gpu {
             surface,
             device,
@@ -448,7 +948,11 @@ impl StreamApp {
             texture_layout,
             sampler,
             frame: None,
+            staging: Vec::new(),
+            egui_renderer,
         });
+        window.focus_window();
+        window.request_redraw();
         Ok(())
     }
 
@@ -456,8 +960,16 @@ impl StreamApp {
         let Some(gpu) = &mut self.gpu else {
             return;
         };
+        let texture_format = match frame.format {
+            PixelFormat::Rgba8 => wgpu::TextureFormat::Rgba8UnormSrgb,
+            PixelFormat::Bgra8 => wgpu::TextureFormat::Bgra8UnormSrgb,
+        };
         let recreate = match &gpu.frame {
-            Some(existing) => existing.width != frame.width || existing.height != frame.height,
+            Some(existing) => {
+                existing.width != frame.width
+                    || existing.height != frame.height
+                    || existing.format != texture_format
+            }
             None => true,
         };
         if recreate {
@@ -471,7 +983,7 @@ impl StreamApp {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                format: texture_format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
@@ -495,19 +1007,26 @@ impl StreamApp {
                 bind_group,
                 width: frame.width,
                 height: frame.height,
+                format: texture_format,
             });
         }
 
         let row_bytes = frame.width * 4;
         let padded_row =
             row_bytes.div_ceil(FRAME_BYTES_PER_ROW_ALIGNMENT) * FRAME_BYTES_PER_ROW_ALIGNMENT;
-        let mut padded = vec![0_u8; padded_row as usize * frame.height as usize];
-        for row in 0..frame.height as usize {
-            let src = row * row_bytes as usize;
-            let dst = row * padded_row as usize;
-            padded[dst..dst + row_bytes as usize]
-                .copy_from_slice(&frame.rgba[src..src + row_bytes as usize]);
-        }
+        let (data, bytes_per_row): (&[u8], u32) = if padded_row == row_bytes {
+            (&frame.pixels, row_bytes)
+        } else {
+            gpu.staging
+                .resize(padded_row as usize * frame.height as usize, 0);
+            for row in 0..frame.height as usize {
+                let src = row * row_bytes as usize;
+                let dst = row * padded_row as usize;
+                gpu.staging[dst..dst + row_bytes as usize]
+                    .copy_from_slice(&frame.pixels[src..src + row_bytes as usize]);
+            }
+            (&gpu.staging, padded_row)
+        };
         let Some(frame_texture) = &gpu.frame else {
             return;
         };
@@ -518,10 +1037,10 @@ impl StreamApp {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &padded,
+            data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(padded_row),
+                bytes_per_row: Some(bytes_per_row),
                 rows_per_image: Some(frame.height),
             },
             wgpu::Extent3d {
@@ -533,30 +1052,46 @@ impl StreamApp {
     }
 
     fn render(&mut self) {
-        if let Some(frame) = self.sink.take_latest() {
-            self.upload(&frame);
-            if let Some(hud) = &mut self.hud {
-                hud.fit_video(frame.width, frame.height);
-                hud.tick();
+        let render_started = Instant::now();
+        let generation = self.sink.generation();
+        let mut frame_taken = false;
+        if generation != self.last_drawn_generation {
+            if let Some(frame) = self.sink.take_latest() {
+                frame_taken = true;
+                self.upload(&frame);
+                if let Some(hud) = &mut self.hud {
+                    hud.fit_video(frame.width, frame.height);
+                    hud.tick();
+                }
+                if let Some(gpu) = &self.gpu {
+                    let surface_aspect = gpu.config.width as f32 / gpu.config.height as f32;
+                    let video_aspect = frame.width as f32 / frame.height as f32;
+                    let (scale_x, scale_y) = if surface_aspect > video_aspect {
+                        (video_aspect / surface_aspect, 1.0)
+                    } else {
+                        (1.0, surface_aspect / video_aspect)
+                    };
+                    let mut uniform = [0_u8; 16];
+                    uniform[0..4].copy_from_slice(&scale_x.to_ne_bytes());
+                    uniform[4..8].copy_from_slice(&scale_y.to_ne_bytes());
+                    gpu.queue.write_buffer(&gpu.uniform_buffer, 0, &uniform);
+                }
+                self.last_drawn_generation = generation;
             }
-            if let Some(gpu) = &self.gpu {
-                let surface_aspect = gpu.config.width as f32 / gpu.config.height as f32;
-                let video_aspect = frame.width as f32 / frame.height as f32;
-                let (scale_x, scale_y) = if surface_aspect > video_aspect {
-                    (video_aspect / surface_aspect, 1.0)
-                } else {
-                    (1.0, surface_aspect / video_aspect)
-                };
-                let mut uniform = [0_u8; 16];
-                uniform[0..4].copy_from_slice(&scale_x.to_ne_bytes());
-                uniform[4..8].copy_from_slice(&scale_y.to_ne_bytes());
-                gpu.queue.write_buffer(&gpu.uniform_buffer, 0, &uniform);
-            }
+        }
+
+        let mut overlay = None;
+        if self.controls_visible {
+            overlay = overlay_frame(self);
+        } else {
+            self.controls_hovered = false;
         }
 
         let Some(gpu) = &mut self.gpu else {
             return;
         };
+        let upload_elapsed = render_started.elapsed();
+        let acquire_started = Instant::now();
         let frame = match gpu.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -565,6 +1100,7 @@ impl StreamApp {
             }
             Err(_) => return,
         };
+        let acquire_elapsed = acquire_started.elapsed();
         if let Some(hud) = &mut self.hud {
             hud.fit_surface(gpu.config.width, gpu.config.height);
             if self.hud_visible {
@@ -577,6 +1113,27 @@ impl StreamApp {
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let egui_screen =
+            overlay
+                .as_ref()
+                .map(|(_, _, pixels_per_point)| egui_wgpu::ScreenDescriptor {
+                    size_in_pixels: [gpu.config.width, gpu.config.height],
+                    pixels_per_point: *pixels_per_point,
+                });
+        if let (Some((textures, primitives, _)), Some(screen)) = (&overlay, &egui_screen) {
+            for (id, delta) in &textures.set {
+                gpu.egui_renderer
+                    .update_texture(&gpu.device, &gpu.queue, *id, delta);
+            }
+            let commands = gpu.egui_renderer.update_buffers(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                primitives.as_slice(),
+                screen,
+            );
+            gpu.queue.submit(commands);
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("reflet-video-pass"),
@@ -613,12 +1170,103 @@ impl StreamApp {
                 }
             }
         }
+        if let (Some((_, primitives, _)), Some(screen)) = (&overlay, &egui_screen) {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("reflet-overlay-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            gpu.egui_renderer
+                .render(&mut pass.forget_lifetime(), primitives.as_slice(), screen);
+        }
+        let submit_started = Instant::now();
         gpu.queue.submit([encoder.finish()]);
         frame.present();
+        let submit_elapsed = submit_started.elapsed();
+        let render_elapsed = render_started.elapsed();
+        if std::env::var_os("REFLET_STREAM_TRACE").is_some() && self.render_count < 40 {
+            eprintln!(
+                "stream-window: render #{} gen={generation} last_drawn={} taken={frame_taken} acquire={acquire_elapsed:?}",
+                self.render_count, self.last_drawn_generation
+            );
+        }
+        self.render_count += 1;
+        if frame_taken {
+            self.upload_count += 1;
+        }
+        self.upload_ns += upload_elapsed.as_nanos() as u64;
+        self.acquire_ns += acquire_elapsed.as_nanos() as u64;
+        self.submit_ns += submit_elapsed.as_nanos() as u64;
+        if std::env::var_os("REFLET_STREAM_TRACE").is_some()
+            && render_elapsed >= Duration::from_millis(20)
+        {
+            eprintln!(
+                "stream-window: render took {render_elapsed:?} (taken={frame_taken} upload={upload_elapsed:?} acquire={acquire_elapsed:?} submit={submit_elapsed:?} surface={}x{})",
+                gpu.config.width, gpu.config.height
+            );
+        }
+        if self.summary_at.elapsed() >= Duration::from_secs(2) {
+            if std::env::var_os("REFLET_STREAM_TRACE").is_some() {
+                let seconds = self.summary_at.elapsed().as_secs_f64();
+                let renders = self.render_count.max(1) as f64;
+                eprintln!(
+                    "stream-window: {:.1} renders/s, {:.1} uploads/s, avg upload {:.2}ms acquire {:.2}ms submit {:.2}ms",
+                    self.render_count as f64 / seconds,
+                    self.upload_count as f64 / seconds,
+                    self.upload_ns as f64 / 1e6 / renders,
+                    self.acquire_ns as f64 / 1e6 / renders,
+                    self.submit_ns as f64 / 1e6 / renders,
+                );
+            }
+            self.render_count = 0;
+            self.upload_count = 0;
+            self.upload_ns = 0;
+            self.acquire_ns = 0;
+            self.submit_ns = 0;
+            self.summary_at = Instant::now();
+        }
+        if let Some((textures, _, _)) = &overlay {
+            for id in &textures.free {
+                gpu.egui_renderer.free_texture(id);
+            }
+        }
+    }
+    fn show_controls(&mut self) {
+        self.controls_visible = true;
+        self.last_activity = Instant::now();
+        if let Some(window) = &self.window {
+            window.set_cursor_visible(true);
+            window.request_redraw();
+        }
+    }
+
+    fn set_fullscreen(&mut self, value: bool) {
+        if let Some(window) = &self.window {
+            window.set_fullscreen(if value {
+                Some(Fullscreen::Borderless(None))
+            } else {
+                None
+            });
+            self.fullscreen = value;
+        }
+        self.show_controls();
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        self.set_fullscreen(!self.fullscreen);
     }
 }
 
-impl ApplicationHandler for StreamApp {
+impl ApplicationHandler<()> for StreamApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(error) = self.initialize(event_loop) {
             self.error = Some(error);
@@ -626,14 +1274,36 @@ impl ApplicationHandler for StreamApp {
         }
     }
 
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+        let generation = self.sink.generation();
+        if generation != self.last_redraw_generation {
+            self.last_redraw_generation = generation;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+    }
+
     fn window_event(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        _event_loop: &ActiveEventLoop,
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        // egui-winit reports `repaint: true` for RedrawRequested itself; waking
+        // the overlay on a redraw would schedule the next redraw forever and
+        // spin the render loop twice per presented frame.
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            if let (Some(window), Some(egui_state)) = (&self.window, self.egui_state.as_mut()) {
+                let response = egui_state.on_window_event(window.as_ref(), &event);
+                if response.repaint {
+                    window.request_redraw();
+                }
+            }
+        }
+
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.close_requested = true,
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.config.width = size.width.max(1);
@@ -641,12 +1311,60 @@ impl ApplicationHandler for StreamApp {
                     gpu.surface.configure(&gpu.device, &gpu.config);
                 }
             }
+            WindowEvent::CursorMoved { .. } | WindowEvent::MouseWheel { .. } => {
+                self.show_controls();
+            }
+            WindowEvent::Focused(true) => {
+                self.show_controls();
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.show_controls();
+                if state == ElementState::Pressed
+                    && button == MouseButton::Left
+                    && !self.controls_hovered
+                {
+                    if let Some(last) = self.last_click {
+                        if last.elapsed() <= Duration::from_millis(320) {
+                            self.last_click = None;
+                            self.toggle_fullscreen();
+                        } else {
+                            self.last_click = Some(Instant::now());
+                        }
+                    } else {
+                        self.last_click = Some(Instant::now());
+                    }
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed && !event.repeat {
-                    if let Key::Character(character) = &event.logical_key {
-                        if character.as_str().eq_ignore_ascii_case("h") {
-                            self.hud_visible = !self.hud_visible;
+                    self.show_controls();
+                    match &event.logical_key {
+                        Key::Character(character) => match character.to_lowercase().as_str() {
+                            "h" => self.hud_visible = !self.hud_visible,
+                            "f" => self.toggle_fullscreen(),
+                            "m" => self.levels.set_muted(!self.levels.muted()),
+                            "w" if self.modifiers.super_key() => self.close_requested = true,
+                            _ => {}
+                        },
+                        Key::Named(NamedKey::Escape) => {
+                            if self.fullscreen {
+                                self.set_fullscreen(false);
+                            } else {
+                                self.close_requested = true;
+                            }
                         }
+                        Key::Named(NamedKey::ArrowUp) => {
+                            let volume = (self.levels.volume() + 0.05).min(1.0);
+                            self.levels.set_volume(volume);
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            let volume = (self.levels.volume() - 0.05).max(0.0);
+                            self.levels.set_volume(volume);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -656,14 +1374,39 @@ impl ApplicationHandler for StreamApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.close_requested {
+            if let Some(stop) = &self.stop {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            event_loop.exit();
+            return;
+        }
         if let Some(stop) = &self.stop {
             if stop.load(std::sync::atomic::Ordering::Relaxed) {
                 event_loop.exit();
                 return;
             }
         }
-        if let Some(window) = &self.window {
-            window.request_redraw();
+        // Keep the overlay and close request responsive.
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(4),
+        ));
+        if self.controls_visible
+            && !self.controls_hovered
+            && self.last_activity.elapsed() > Duration::from_millis(5000)
+        {
+            self.controls_visible = false;
+            if let Some(window) = &self.window {
+                window.set_cursor_visible(false);
+                window.request_redraw();
+            }
+        }
+        let generation = self.sink.generation();
+        if generation != self.last_redraw_generation {
+            self.last_redraw_generation = generation;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
         }
     }
 }
@@ -684,8 +1427,25 @@ pub fn open_window_with_label_and_stop(
     label: &str,
     stop: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(), String> {
-    let event_loop = EventLoop::new().map_err(|error| format!("event loop failed: {error}"))?;
-    let mut app = StreamApp::new(sink, label.to_string(), stop);
+    open_window_with_label_and_stop_and_levels(sink, label, stop, AudioLevels::default(), None)
+}
+
+/// Opens the window with shared live audio levels and the stream controls.
+pub fn open_window_with_label_and_stop_and_levels(
+    sink: FrameSink,
+    label: &str,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    levels: AudioLevels,
+    controls: Option<Arc<StreamControls>>,
+) -> Result<(), String> {
+    let event_loop = EventLoop::with_user_event()
+        .build()
+        .map_err(|error| format!("event loop failed: {error}"))?;
+    let proxy = event_loop.create_proxy();
+    sink.set_waker(Box::new(move || {
+        let _ = proxy.send_event(());
+    }));
+    let mut app = StreamApp::new(sink, label.to_string(), stop, levels, controls);
     event_loop
         .run_app(&mut app)
         .map_err(|error| format!("stream window failed: {error}"))?;

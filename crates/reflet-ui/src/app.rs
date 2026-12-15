@@ -6,21 +6,38 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use dioxus::html::Key;
 use dioxus::prelude::*;
+use reflet_session::psn_stream::{pair_console_with_progress, PairingProgress, PairingStage};
 use reflet_session::{LaunchSettings, StreamProcess, StreamStatus};
 
 use crate::settings::{relative_time, ConsoleEntry, LastSession, UiSettings};
-use crate::state::{match_preset, QualityPreset};
+use crate::state::{match_preset, QualityPreset, QualitySettings};
 
 const MAIN_CSS: &str = include_str!("../assets/main.css");
 const MARK_WHITE_BYTES: &[u8] = include_bytes!("../assets/mark.png");
 const MARK_INK_BYTES: &[u8] = include_bytes!("../assets/mark-dark.png");
+const FONT_SPACE_BYTES: &[u8] = include_bytes!("../assets/space-grotesk.woff2");
+const FONT_JAKARTA_BYTES: &[u8] = include_bytes!("../assets/plus-jakarta-sans.woff2");
 
 static MARK_WHITE: LazyLock<String> = LazyLock::new(|| data_uri(MARK_WHITE_BYTES));
 static MARK_INK: LazyLock<String> = LazyLock::new(|| data_uri(MARK_INK_BYTES));
+static FONT_CSS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "@font-face {{ font-family: \"Space Grotesk\"; font-style: normal; font-weight: 300 700; font-display: swap; src: url(\"{}\") format(\"woff2\"); }}\n@font-face {{ font-family: \"Plus Jakarta Sans\"; font-style: normal; font-weight: 200 800; font-display: swap; src: url(\"{}\") format(\"woff2\"); }}",
+        font_data_uri(FONT_SPACE_BYTES),
+        font_data_uri(FONT_JAKARTA_BYTES),
+    )
+});
 
 fn data_uri(bytes: &[u8]) -> String {
     format!(
         "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+fn font_data_uri(bytes: &[u8]) -> String {
+    format!(
+        "data:font/woff2;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
     )
 }
@@ -83,18 +100,29 @@ pub fn App() -> Element {
                 settings.theme = theme;
             }
         }
+        if let Some(index) = settings.consoles.iter().position(|console| console.psn) {
+            settings.selected = index;
+        }
         settings
     });
-    let mut screen = use_signal(|| match std::env::var("REFLET_UI_SCREEN").as_deref() {
+    let initial_needs_setup = settings
+        .read()
+        .consoles
+        .iter()
+        .all(|console| !console.psn && !console.paired);
+    let mut screen = use_signal(move || match std::env::var("REFLET_UI_SCREEN").as_deref() {
         Ok("onboarding") => Screen::Onboarding,
         Ok("psn") => Screen::Psn,
+        Ok("home") => Screen::Home,
+        _ if initial_needs_setup => Screen::Onboarding,
         _ => Screen::Home,
     });
     let mut settings_open = use_signal(|| std::env::var("REFLET_UI_SETTINGS").is_ok());
     let mut process = use_signal(|| None::<StreamProcess>);
-    let mut note = use_signal(|| {
-        String::from("Ready. Play connects to your console when its credentials are configured.")
-    });
+    let mut psn_status = use_signal(reflet_session::psn::status);
+    let mut note = use_signal(|| String::from("Ready. Select a console and press Play."));
+    let mut pairing = use_signal(|| None::<PairingProgress>);
+    let mut pairing_cancel = use_signal(|| None::<std::sync::Arc<std::sync::atomic::AtomicBool>>);
     let mut onboarding_seed = use_signal(OnboardingSeed::default);
 
     use_effect(move || {
@@ -115,24 +143,75 @@ pub fn App() -> Element {
         }
     });
 
+    use_effect(move || {
+        let _ = screen();
+        let current = reflet_session::psn::status();
+        let needs_profile = current.connected && current.online_id.is_empty();
+        psn_status.set(current);
+        if needs_profile {
+            spawn(async move {
+                let result = tokio::task::spawn_blocking(reflet_session::psn::refresh_saved).await;
+                if matches!(result, Ok(Ok(_))) {
+                    psn_status.set(reflet_session::psn::status());
+                }
+            });
+        }
+    });
+
     use_future(move || async move {
         loop {
             tokio::time::sleep(Duration::from_millis(750)).await;
-            let stopped = {
+            let (stopped, progress) = {
                 let mut slot = process.write();
                 match slot.as_mut() {
-                    Some(stream) => !matches!(stream.poll(), StreamStatus::Streaming),
-                    None => false,
+                    Some(stream) => {
+                        let stopped = !matches!(stream.poll(), StreamStatus::Streaming);
+                        let progress = if stopped {
+                            None
+                        } else {
+                            stream.log_path().and_then(session_progress)
+                        };
+                        (stopped, progress)
+                    }
+                    None => (false, None),
                 }
             };
             if stopped {
+                let detail = {
+                    let slot = process.read();
+                    slot.as_ref()
+                        .and_then(|stream| stream.log_path())
+                        .and_then(session_error)
+                };
                 let _ = process.write().take();
-                note.set("Session ended. The stream window was closed.".to_string());
+                note.set(match detail {
+                    Some(error) => {
+                        let mut message = format!("Session failed: {error}");
+                        if error.contains("did not join") {
+                            message.push_str(
+                                " Fully power-cycle the PS5 (not just rest mode), then retry.",
+                            );
+                        }
+                        if error.contains("9295") || error.contains("Connection refused") {
+                            message.push_str(
+                                " Check that the console is selected on Home and powered on.",
+                            );
+                        }
+                        message
+                    }
+                    None => "Session ended. The stream window was closed.".to_string(),
+                });
+            } else if let Some(progress) = progress {
+                if note.read().as_str() != progress {
+                    note.set(progress);
+                }
             }
         }
     });
 
     let snapshot = settings.read().clone();
+    let psn = psn_status();
+    let psn_avatar = psn.avatar_url.replace("http://", "https://");
     let current = snapshot.quality;
     let preset = match_preset(&current);
     let preset_label = preset.map_or("Custom", QualityPreset::name);
@@ -163,14 +242,15 @@ pub fn App() -> Element {
     let repair_console_sheet = selected_console.clone();
 
     rsx! {
+        style { dangerous_inner_html: FONT_CSS.as_str() }
         style { dangerous_inner_html: MAIN_CSS }
         a { class: "skip-link", href: "#main", "Skip to content" }
         div { class: "app", "data-theme": theme,
             aside { class: "sidebar",
                 div { class: "brand",
-                    img { class: "mark mark-white", src: MARK_WHITE.as_str(), alt: "Reflet" }
-                    img { class: "mark mark-ink", src: MARK_INK.as_str(), alt: "Reflet" }
-                    span { class: "brand-name", "Reflet" }
+                    img { class: "mark mark-white", src: MARK_WHITE.as_str(), alt: "" }
+                    img { class: "mark mark-ink", src: MARK_INK.as_str(), alt: "" }
+                    span { class: "brand-name", "REFLET" }
                 }
                 p { class: "section-label", "Consoles" }
                 for (index, console) in snapshot.consoles.iter().enumerate() {
@@ -190,17 +270,22 @@ pub fn App() -> Element {
                     p { class: "console-meta empty-row", "No console configured" }
                 }
                 button {
-                    class: "add-console",
-                    onclick: move |_| {
-                        onboarding_seed.set(OnboardingSeed::default());
-                        screen.set(Screen::Onboarding);
-                    },
-                    "+ Add a console"
-                }
-                button {
-                    class: "add-console",
+                    class: "sidebar-account",
                     onclick: move |_| screen.set(Screen::Psn),
-                    "PSN account"
+                    if psn.connected && !psn_avatar.is_empty() {
+                        img { class: "sidebar-avatar", src: "{psn_avatar}", alt: "" }
+                    } else {
+                        span { class: "sidebar-account-icon", PsnLogo {} }
+                    }
+                    span {
+                        class: "sidebar-account-label",
+                        if psn.connected && !psn.online_id.is_empty() {
+                            "{psn.online_id}"
+                        } else {
+                            "PSN account"
+                        }
+                    }
+                    span { class: "sidebar-account-chevron", "›" }
                 }
                 div { class: "sidebar-footer",
                     p { class: "section-label", "Appearance" }
@@ -239,16 +324,26 @@ pub fn App() -> Element {
                                 h2 { "{console_name}" }
                                 p { class: "card-subtitle",
                                     if let Some(console) = &selected_console {
-                                        "{console.host}"
+                                        "{console_address(console)}"
                                     } else {
-                                        "Add a console to prepare pairing."
+                                        "Connect PSN to discover your console."
                                     }
                                 }
                             }
                             if let Some(console) = &selected_console {
                                 span {
                                     class: if console.paired { "badge" } else { "badge pending" },
-                                    if console.paired { "Paired" } else { "Pairing pending" }
+                                    if console.psn {
+                                        if console.paired {
+                                            "PSN"
+                                        } else {
+                                            "Pair with PSN"
+                                        }
+                                    } else if console.paired {
+                                        "Paired"
+                                    } else {
+                                        "Pairing pending"
+                                    }
                                 }
                             }
                         }
@@ -264,13 +359,15 @@ pub fn App() -> Element {
                         }
                         div { class: "hairline" }
                         p { class: "source",
-                            "Quality: {preset_label}. Play connects to the configured console; without credentials it runs the loopback media session."
+                            "Quality: {preset_label}. Play starts Remote Play for the selected console."
                         }
                         if selected_console.is_none() {
                             div { class: "empty-state",
-                                p { class: "card-subtitle", "No console saved yet. Add its address to prepare pairing." }
+                                p { class: "card-subtitle",
+                                    "No console saved yet. Connect PSN to discover your PS5."
+                                }
                                 button {
-                                    class: "secondary",
+                                    class: "primary",
                                     onclick: move |_| {
                                         onboarding_seed.set(OnboardingSeed::default());
                                         screen.set(Screen::Onboarding);
@@ -283,8 +380,16 @@ pub fn App() -> Element {
                     div { class: "actions",
                         button {
                             class: "primary",
+                            disabled: pairing_is_active(&pairing())
+                                || (!streaming && selected_console.is_none()),
                             onclick: move |_| toggle_stream(process, settings, note),
-                            if streaming { "Stop" } else { "Play" }
+                            if pairing_is_active(&pairing()) {
+                                "Pairing…"
+                            } else if streaming {
+                                "Stop"
+                            } else {
+                                "Play"
+                            }
                         }
                         button {
                             class: "secondary",
@@ -293,55 +398,144 @@ pub fn App() -> Element {
                         }
                         button {
                             class: "secondary",
-                            disabled: selected_console.is_none(),
+                            disabled: selected_console.is_none()
+                                || streaming
+                                || pairing_is_active(&pairing()),
                             onclick: move |_| {
-                                let seed = repair_console_main
-                                    .as_ref()
-                                    .map(|console| OnboardingSeed {
+                                if pairing_is_active(&pairing()) {
+                                    return;
+                                }
+                                let Some(console) = repair_console_main.clone() else {
+                                    return;
+                                };
+                                if console.psn && !console.duid.is_empty() {
+                                    let duid = console.duid.clone();
+                                    let (sender, receiver) = std::sync::mpsc::channel();
+                                    let cancel = std::sync::Arc::new(
+                                        std::sync::atomic::AtomicBool::new(false),
+                                    );
+                                    let finished = std::sync::Arc::new(
+                                        std::sync::atomic::AtomicBool::new(false),
+                                    );
+                                    pairing.set(Some(PairingProgress::Attempt {
+                                        current: 0,
+                                        total: 3,
+                                    }));
+                                    pairing_cancel.set(Some(cancel.clone()));
+                                    note.set("Pairing the console over PSN…".to_string());
+                                    let mut pairing_signal = pairing;
+                                    let receiver_finished = finished.clone();
+                                    spawn(async move {
+                                        loop {
+                                            match receiver.try_recv() {
+                                                Ok(progress) => {
+                                                    if !receiver_finished.load(
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    ) {
+                                                        pairing_signal.set(Some(progress));
+                                                    }
+                                                }
+                                                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                                    tokio::time::sleep(Duration::from_millis(100))
+                                                        .await
+                                                }
+                                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                                    break
+                                                }
+                                            }
+                                        }
+                                    });
+                                    let mut settings = settings;
+                                    let mut note = note;
+                                    let mut pairing = pairing;
+                                    let mut pairing_cancel = pairing_cancel;
+                                    spawn(async move {
+                                        let result = tokio::task::spawn_blocking(move || {
+                                            pair_console_with_progress(&duid, sender, cancel)
+                                        })
+                                        .await;
+                                        finished.store(
+                                            true,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
+                                        match result {
+                                            Ok(Ok(())) => {
+                                                let index = settings.read().selected;
+                                                if let Some(entry) =
+                                                    settings.write().consoles.get_mut(index)
+                                                {
+                                                    entry.paired = true;
+                                                }
+                                                pairing.set(Some(PairingProgress::Succeeded));
+                                                note.set("Console paired over PSN.".to_string());
+                                            }
+                                            Ok(Err(error)) => {
+                                                note.set(error.clone());
+                                                pairing.set(Some(PairingProgress::Failed(error)));
+                                            }
+                                            Err(error) => {
+                                                let message =
+                                                    format!("Pairing task failed: {error}");
+                                                note.set(message.clone());
+                                                pairing.set(Some(PairingProgress::Failed(message)));
+                                            }
+                                        }
+                                        pairing_cancel.set(None);
+                                    });
+                                } else {
+                                    let seed = OnboardingSeed {
                                         name: console.name.clone(),
                                         host: console.host.clone(),
-                                    })
-                                    .unwrap_or_default();
-                                onboarding_seed.set(seed);
-                                screen.set(Screen::Onboarding);
+                                    };
+                                    onboarding_seed.set(seed);
+                                    screen.set(Screen::Onboarding);
+                                }
                             },
                             "Re-pair"
                         }
-                        button {
-                            class: "secondary",
-                            onclick: move |_| {
-                                onboarding_seed.set(OnboardingSeed::default());
-                                screen.set(Screen::Onboarding);
-                            },
-                            "New PS5"
-                        }
                     }
                     p { class: "note", aria_live: "polite", "{note}" }
-                    if let Some(last) = &last_session {
-                        div { class: "last-session",
-                            p { class: "note", "Last session · {last}" }
+                    if let Some(progress) = pairing() {
+                        p { class: "note", aria_live: "polite", "{pairing_label(&progress)}" }
+                        if pairing_is_active(&Some(progress)) {
                             button {
                                 class: "secondary",
-                                onclick: move |_| start_stream(process, settings, note),
-                                "Reconnect"
+                                onclick: move |_| {
+                                    if let Some(flag) = pairing_cancel() {
+                                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        note.set("Cancelling pairing…".to_string());
+                                    }
+                                },
+                                "Cancel pairing"
                             }
                         }
+                    }
+                    if let Some(last) = &last_session {
+                        p { class: "note", "Last session · {last}" }
                     }
                 } else if screen() == Screen::Onboarding {
                     Onboarding {
                         seed: onboarding_seed(),
-                        on_save: move |entry: ConsoleEntry| {
-                            settings.write().upsert_console(entry);
-                            note.set(
-                                "Console saved. Pairing completes with the console transport."
-                                    .to_string(),
-                            );
+                        on_save: move |result: OnboardingResult| {
+                            settings.write().quality = result.quality;
+                            settings.write().upsert_console(result.console);
+                            note.set("Console saved. Press Play to start.".to_string());
                             screen.set(Screen::Home);
                         },
                         on_cancel: move |_| screen.set(Screen::Home),
                     }
                 } else {
-                    PsnPage { on_back: move |_| screen.set(Screen::Home) }
+                    PsnPage {
+                        status: psn_status,
+                        on_use: move |entry| {
+                            settings.write().upsert_console(entry);
+                            note.set(
+                                "PSN console selected. Play starts its Remote Play session."
+                                    .to_string(),
+                            );
+                            screen.set(Screen::Home);
+                        },
+                    }
                 }
             }
             if settings_open() {
@@ -536,31 +730,186 @@ fn Meta(label: String, value: String) -> Element {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OnboardingResult {
+    console: ConsoleEntry,
+    quality: QualitySettings,
+}
+
+fn entry_key(entry: &ConsoleEntry) -> String {
+    if entry.psn {
+        entry.duid.clone()
+    } else {
+        entry.host.clone()
+    }
+}
+
+fn onboarding_entries(
+    discovered: &[reflet_session::discovery::DiscoveredHost],
+    summary: &Option<reflet_session::psn::PsnSummary>,
+) -> Vec<ConsoleEntry> {
+    let mut entries = Vec::new();
+    if let Some(summary) = summary {
+        for console in &summary.consoles {
+            let local = discovered
+                .iter()
+                .find(|host| !host.id.is_empty() && host.id.eq_ignore_ascii_case(&console.duid));
+            entries.push(ConsoleEntry {
+                name: console.name.clone(),
+                host: local.map(|host| host.address.clone()).unwrap_or_default(),
+                paired: false,
+                duid: console.duid.clone(),
+                psn: true,
+            });
+        }
+    }
+    for host in discovered {
+        if entries
+            .iter()
+            .any(|entry| entry.psn && entry.duid.eq_ignore_ascii_case(&host.id))
+        {
+            continue;
+        }
+        entries.push(ConsoleEntry {
+            name: if host.name.is_empty() {
+                host.address.clone()
+            } else {
+                host.name.clone()
+            },
+            host: host.address.clone(),
+            paired: false,
+            duid: host.id.clone(),
+            psn: false,
+        });
+    }
+    entries
+}
+
+fn run_discovery(
+    mut busy: Signal<bool>,
+    mut note: Signal<String>,
+    mut found: Signal<Vec<reflet_session::discovery::DiscoveredHost>>,
+) {
+    if busy() {
+        return;
+    }
+    busy.set(true);
+    note.set("Searching for consoles on your network…".to_string());
+    spawn(async move {
+        let result = tokio::task::spawn_blocking(|| {
+            reflet_session::discovery::discover_consoles(std::time::Duration::from_millis(1500))
+        })
+        .await;
+        match result {
+            Ok(hosts) => {
+                note.set(if hosts.is_empty() {
+                    "No console detected. Check that the PS5 is on and Remote Play is enabled."
+                        .to_string()
+                } else if hosts.len() == 1 {
+                    "1 console found on your local network.".to_string()
+                } else {
+                    format!("{} consoles found on your local network.", hosts.len())
+                });
+                found.set(hosts);
+            }
+            Err(error) => note.set(format!("Discovery failed: {error}")),
+        }
+        busy.set(false);
+    });
+}
+
+fn refresh_psn_into(
+    mut summary: Signal<Option<reflet_session::psn::PsnSummary>>,
+    mut note: Signal<String>,
+    mut busy: Signal<bool>,
+) {
+    if busy() {
+        return;
+    }
+    busy.set(true);
+    note.set("Refreshing PSN consoles…".to_string());
+    spawn(async move {
+        let result = tokio::task::spawn_blocking(reflet_session::psn::refresh_saved).await;
+        match result {
+            Ok(Ok(session)) => {
+                note.set(format!("{} PSN console(s) found.", session.consoles.len()));
+                summary.set(Some(session));
+            }
+            Ok(Err(error)) => note.set(error),
+            Err(error) => note.set(format!("PSN task failed: {error}")),
+        }
+        busy.set(false);
+    });
+}
+
 #[component]
 fn Onboarding(
     seed: OnboardingSeed,
-    on_save: EventHandler<ConsoleEntry>,
+    on_save: EventHandler<OnboardingResult>,
     on_cancel: EventHandler<()>,
 ) -> Element {
+    let initial_selected = if seed.host.trim().is_empty() {
+        None
+    } else {
+        Some(ConsoleEntry {
+            name: if seed.name.trim().is_empty() {
+                "PlayStation 5".to_string()
+            } else {
+                seed.name.clone()
+            },
+            host: seed.host.clone(),
+            paired: false,
+            ..ConsoleEntry::default()
+        })
+    };
     let mut step = use_signal(|| {
         std::env::var("REFLET_UI_STEP")
             .ok()
             .and_then(|value| value.parse::<u8>().ok())
             .unwrap_or(0)
-            .min(2)
+            .min(4)
     });
-    let mut name = use_signal(|| {
-        if seed.name.trim().is_empty() {
-            "PlayStation 5".to_string()
-        } else {
-            seed.name.clone()
+    let discovered = use_signal(Vec::<reflet_session::discovery::DiscoveredHost>::new);
+    let discovering = use_signal(|| false);
+    let discovery_note = use_signal(|| "Searching for consoles on your network…".to_string());
+    let summary = use_signal(|| None::<reflet_session::psn::PsnSummary>);
+    let psn_connected = use_signal(|| reflet_session::psn::status().connected);
+    let mut psn_code = use_signal(String::new);
+    let mut psn_busy = use_signal(|| false);
+    let mut psn_note = use_signal(|| {
+        "Sign in on the Sony page, then paste the redirect URL containing code=…".to_string()
+    });
+    let mut selected = use_signal(|| initial_selected);
+    let mut preset = use_signal(|| 1_usize);
+    let mut hdr = use_signal(|| false);
+    let mut bitrate = use_signal(|| 25_u32);
+    let mut error = use_signal(String::new);
+    let mut started = use_signal(|| false);
+    let current_step = step();
+    let steps = ["Welcome", "Console", "PSN", "Quality", "Ready"];
+    let entries = onboarding_entries(&discovered(), &summary());
+    let selected_key = selected().map(|entry| entry_key(&entry));
+    let quality = QualityPreset::ALL[preset()].settings();
+    let bitrate_percent = ((bitrate().saturating_sub(2) as f32 / 48.0) * 100.0).clamp(0.0, 100.0);
+    let quality_line = format!(
+        "Quality: {} × {} · {} fps · {} Mbit/s{}",
+        quality.width,
+        quality.height,
+        quality.fps,
+        bitrate(),
+        if hdr() { " · HDR" } else { "" }
+    );
+
+    use_effect(move || {
+        if started() {
+            return;
+        }
+        started.set(true);
+        run_discovery(discovering, discovery_note, discovered);
+        if reflet_session::psn::status().connected {
+            refresh_psn_into(summary, psn_note, psn_busy);
         }
     });
-    let mut host = use_signal(|| seed.host.clone());
-    let mut pin = use_signal(String::new);
-    let mut error = use_signal(String::new);
-    let current_step = step();
-    let steps = ["Console", "PIN", "Review"];
 
     rsx! {
         header { class: "top-bar",
@@ -570,182 +919,383 @@ fn Onboarding(
             }
         }
         section { class: "card onboarding",
-            h2 { "Your PS5, reflected on this computer." }
-            p { class: "card-subtitle",
-                "Reflet streams over your local network. Pair your console once, then play from this Mac, PC or Linux machine."
-            }
-            ol { class: "wizard-steps",
-                for (index, label) in steps.iter().enumerate() {
-                    li {
-                        key: "{index}",
-                        class: if current_step == index as u8 {
-                            "active"
-                        } else if current_step > index as u8 {
-                            "done"
-                        } else {
-                            ""
-                        },
-                        span { class: "step-index", "{index + 1}" }
-                        "{label}"
+            div { class: "wizard-progress",
+                div { class: "wizard-progress-copy",
+                    span { class: "wizard-kicker", "Step {current_step + 1} of {steps.len()}" }
+                    span { class: "wizard-current", "{steps[current_step as usize]}" }
+                }
+                div {
+                    class: "wizard-track",
+                    role: "progressbar",
+                    aria_label: "Setup progress",
+                    aria_valuemin: "1",
+                    aria_valuemax: "{steps.len()}",
+                    aria_valuenow: "{current_step + 1}",
+                    for index in 0..steps.len() {
+                        span {
+                            key: "{index}",
+                            class: if index < current_step as usize {
+                                "wizard-segment done"
+                            } else if index == current_step as usize {
+                                "wizard-segment active"
+                            } else {
+                                "wizard-segment"
+                            },
+                        }
                     }
                 }
             }
             if current_step == 0 {
-                div { class: "field",
-                    label { class: "field-label", r#for: "console-host", "Console address" }
-                    input {
-                        id: "console-host",
-                        r#type: "text",
-                        placeholder: "192.168.1.20",
-                        value: "{host}",
-                        autofocus: true,
-                        aria_label: "Console address",
-                        oninput: move |event| host.set(event.value()),
-                    }
-                    p { class: "toggle-subtitle", "The local IP shown in the PS5 network settings." }
+                h2 { "Play your PS5 on this computer." }
+                p { class: "card-subtitle",
+                    "Find your PS5, sign in with PlayStation Network, and start playing in a few steps."
                 }
-                div { class: "field",
-                    label { class: "field-label", r#for: "console-name", "Console name" }
-                    input {
-                        id: "console-name",
-                        r#type: "text",
-                        value: "{name}",
-                        aria_label: "Console name",
-                        oninput: move |event| name.set(event.value()),
+                ul { class: "feature-list",
+                    li { "Your PS5 is found automatically on your local network." }
+                    li { "Sign in with PlayStation Network once; your password stays with Sony." }
+                    li { "Choose the quality preset that fits your connection." }
+                }
+                div { class: "actions",
+                    button {
+                        class: "primary",
+                        onclick: move |_| step.set(1),
+                        "Get started"
+                    }
+                    button {
+                        class: "ghost",
+                        onclick: move |_| on_cancel.call(()),
+                        "Cancel"
                     }
                 }
             } else if current_step == 1 {
+                h2 { "Choose your console" }
+                p { class: "card-subtitle", "We search your local network for your PS5." }
+                div { class: "console-picker",
+                    div { class: "discovery",
+                        div { class: "discovery-copy",
+                            p { class: "toggle-title", "Consoles on your network" }
+                            p { class: "toggle-subtitle", "{discovery_note}" }
+                        }
+                        button {
+                            class: "secondary",
+                            disabled: discovering(),
+                            onclick: move |_| run_discovery(discovering, discovery_note, discovered),
+                            if discovering() { "Searching…" } else { "Search" }
+                        }
+                    }
+                    if entries.is_empty() {
+                        div { class: "empty-state",
+                            p { class: "card-subtitle",
+                                "No console detected yet. Check that the PS5 is on, on the same Wi-Fi, and Remote Play is enabled."
+                            }
+                        }
+                    } else {
+                        div { class: "console-list",
+                            for entry in entries {
+                                button {
+                                    key: "{entry_key(&entry)}",
+                                    class: if selected_key.as_deref() == Some(entry_key(&entry).as_str()) {
+                                        "console-row selected"
+                                    } else {
+                                        "console-row"
+                                    },
+                                    onclick: {
+                                        let entry = entry.clone();
+                                        move |_| selected.set(Some(entry.clone()))
+                                    },
+                                    span { class: if entry.paired { "console-dot" } else { "console-dot pending" } }
+                                    span { class: "console-copy",
+                                        span { class: "console-name", "{entry.name}" }
+                                        span { class: "console-meta",
+                                            if entry.psn {
+                                                if entry.host.is_empty() {
+                                                    "Listed via PSN — turn it on, on the same network"
+                                                } else {
+                                                    "{entry.host} · PSN"
+                                                }
+                                            } else {
+                                                "{entry.host}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                div { class: "actions",
+                    button {
+                        class: "secondary",
+                        onclick: move |_| step.set(0),
+                        "Back"
+                    }
+                    button {
+                        class: "primary",
+                        onclick: move |_| {
+                            if selected().is_none() {
+                                error.set("Select a console to continue.".to_string());
+                            } else {
+                                error.set(String::new());
+                                step.set(2);
+                            }
+                        },
+                        "Continue"
+                    }
+                    button {
+                        class: "ghost",
+                        onclick: move |_| on_cancel.call(()),
+                        "Cancel"
+                    }
+                }
+            } else if current_step == 2 {
+                h2 { "Connect your PSN account" }
+                p { class: "card-subtitle",
+                    "Sony only allows pairing a new device with a PSN account. Your password stays with Sony."
+                }
+                div { class: "actions",
+                    button {
+                        class: "secondary",
+                        disabled: psn_busy(),
+                        onclick: move |_| match reflet_session::psn::open_authorize_url() {
+                            Ok(()) => psn_note.set(
+                                "PSN sign-in opened in your browser. Sign in, then paste the full redirect URL below."
+                                    .to_string(),
+                            ),
+                            Err(error) => psn_note.set(error),
+                        },
+                        "Open the sign-in page"
+                    }
+                }
                 div { class: "field",
-                    label { class: "field-label", r#for: "console-pin", "Pairing PIN" }
+                    label { class: "field-label", r#for: "psn-code", "Redirect URL or authorization code" }
                     input {
-                        id: "console-pin",
+                        id: "psn-code",
                         r#type: "text",
-                        inputmode: "numeric",
-                        autocomplete: "off",
-                        placeholder: "12345678",
-                        value: "{pin}",
-                        autofocus: true,
-                        aria_label: "Eight-digit pairing PIN",
+                        placeholder: "https://remoteplay.dl.playstation.net/remoteplay/redirect?code=…",
+                        value: "{psn_code}",
+                        aria_label: "PSN authorization code",
+                        oninput: move |event| psn_code.set(event.value()),
+                    }
+                }
+                div { class: "actions",
+                    button {
+                        class: "primary",
+                        disabled: psn_busy() || psn_code().trim().is_empty(),
+                        onclick: move |_| {
+                            if psn_busy() {
+                                return;
+                            }
+                            let value = psn_code();
+                            psn_busy.set(true);
+                            psn_note.set("Connecting to PSN…".to_string());
+                            let mut summary = summary;
+                            let mut connected = psn_connected;
+                            let mut note = psn_note;
+                            let mut busy = psn_busy;
+                            spawn(async move {
+                                let result = tokio::task::spawn_blocking(move || {
+                                    reflet_session::psn::login_code(&value)
+                                })
+                                .await;
+                                match result {
+                                    Ok(Ok(session)) => {
+                                        connected.set(true);
+                                        note.set(format!(
+                                            "PSN connected. {} console(s) found.",
+                                            session.consoles.len()
+                                        ));
+                                        summary.set(Some(session));
+                                    }
+                                    Ok(Err(error)) => note.set(error),
+                                    Err(error) => note.set(format!("PSN task failed: {error}")),
+                                }
+                                busy.set(false);
+                            });
+                        },
+                        if psn_busy() { "Working…" } else { "Verify" }
+                    }
+                }
+                if let Some(session) = summary() {
+                    p { class: "field-label", "Consoles on this account" }
+                    for console in session.consoles {
+                        button {
+                            key: "{console.duid}",
+                            class: "psn-console",
+                            onclick: {
+                                let name = console.name.clone();
+                                let duid = console.duid.clone();
+                                let enabled = console.remote_play_enabled;
+                                move |_| selected.set(Some(ConsoleEntry {
+                                    name: name.clone(),
+                                    host: String::new(),
+                                    paired: enabled,
+                                    duid: duid.clone(),
+                                    psn: true,
+                                }))
+                            },
+                            span { class: "console-copy",
+                                span { class: "console-name", "{console.name}" }
+                                span { class: "console-meta", "{console.duid}" }
+                            }
+                        }
+                    }
+                }
+                p { class: "note", aria_live: "polite", "{psn_note}" }
+                div { class: "actions",
+                    button {
+                        class: "secondary",
+                        onclick: move |_| step.set(1),
+                        "Back"
+                    }
+                    button {
+                        class: "primary",
+                        onclick: move |_| {
+                            if !psn_connected() {
+                                error.set("Connect your PSN account to continue.".to_string());
+                            } else {
+                                error.set(String::new());
+                                step.set(3);
+                            }
+                        },
+                        "Continue"
+                    }
+                    button {
+                        class: "ghost",
+                        onclick: move |_| on_cancel.call(()),
+                        "Cancel"
+                    }
+                }
+            } else if current_step == 3 {
+                h2 { "Set the quality" }
+                p { class: "card-subtitle", "Presets can be adjusted afterwards." }
+                div { class: "quality-presets",
+                    for (index, candidate) in QualityPreset::ALL.iter().enumerate() {
+                        button {
+                            key: "{index}",
+                            class: if preset() == index { "console-row selected" } else { "console-row" },
+                            onclick: move |_| {
+                                preset.set(index);
+                                let settings = QualityPreset::ALL[index].settings();
+                                hdr.set(settings.hdr);
+                                bitrate.set(settings.bitrate_kbps / 1000);
+                            },
+                            span { class: "console-copy",
+                                span { class: "console-name", "{candidate.name()}" }
+                                span { class: "console-meta", "{candidate.summary()}" }
+                            }
+                        }
+                    }
+                }
+                div { class: "field",
+                    label { class: "field-label", r#for: "psn-bitrate", "Max bitrate: {bitrate} Mbit/s" }
+                    input {
+                        id: "psn-bitrate",
+                        r#type: "range",
+                        min: "2",
+                        max: "50",
+                        value: "{bitrate}",
+                        style: "--range: {bitrate_percent:.0}%;",
                         oninput: move |event| {
-                            let digits: String = event
-                                .value()
-                                .chars()
-                                .filter(|character| character.is_ascii_digit())
-                                .take(8)
-                                .collect();
-                            pin.set(digits);
+                            if let Ok(value) = event.value().parse::<u32>() {
+                                bitrate.set(value);
+                            }
                         },
                     }
-                    p { class: "toggle-subtitle",
-                        "The 8-digit code shown on the PS5. The console transport is not wired yet, so no pairing request is sent and the PIN is never stored."
+                }
+                label { class: "toggle",
+                    input {
+                        r#type: "checkbox",
+                        checked: hdr(),
+                        onchange: move |_| hdr.set(!hdr()),
+                    }
+                    span { "HDR (if the console and display support it)" }
+                }
+                div { class: "actions",
+                    button {
+                        class: "secondary",
+                        onclick: move |_| step.set(2),
+                        "Back"
+                    }
+                    button {
+                        class: "primary",
+                        onclick: move |_| step.set(4),
+                        "Continue"
+                    }
+                    button {
+                        class: "ghost",
+                        onclick: move |_| on_cancel.call(()),
+                        "Cancel"
                     }
                 }
             } else {
-                div { class: "review",
-                    div {
-                        p { class: "field-label", "Console" }
-                        p { class: "toggle-title", "{name}" }
-                        p { class: "toggle-subtitle", "{host}" }
+                h2 { "Ready to play" }
+                if let Some(console) = selected() {
+                    div { class: "review",
+                        div {
+                            p { class: "field-label", "Console" }
+                            p { class: "toggle-title", "{console.name}" }
+                            p { class: "toggle-subtitle",
+                                if console.psn {
+                                    "PSN · {console.duid}"
+                                } else {
+                                    "{console.host}"
+                                }
+                            }
+                        }
                     }
-                    p { class: "sheet-note",
-                        "Pairing pending: the console transport completes the handshake in the next protocol step. The PIN was used only for this screen."
+                } else {
+                    p { class: "error-text", role: "alert", "Select a console first." }
+                }
+                p { class: "toggle-subtitle", "{quality_line}" }
+                p { class: "note", aria_live: "polite", "{psn_note}" }
+                div { class: "actions",
+
+                    button {
+                        class: "primary",
+                        onclick: move |_| {
+                            let Some(console) = selected() else {
+                                error.set("Select a console first.".to_string());
+                                return;
+                            };
+                            let mut quality = QualityPreset::ALL[preset()].settings();
+                            quality.hdr = quality.hdr && hdr();
+                            quality.bitrate_kbps = bitrate() * 1000;
+                            on_save.call(OnboardingResult { console, quality });
+                        },
+                        "Save console"
+                    }
+                    button {
+                        class: "secondary",
+                        onclick: move |_| step.set(3),
+                        "Back"
                     }
                 }
             }
             if !error().is_empty() {
                 p { class: "error-text", role: "alert", "{error}" }
             }
-            div { class: "actions",
-                if current_step == 0 {
-                    button {
-                        class: "primary",
-                        onclick: move |_| {
-                            let value = host().trim().to_string();
-                            if value.is_empty() || value.chars().any(char::is_whitespace) {
-                                error.set("Enter the console address without spaces.".to_string());
-                            } else {
-                                error.set(String::new());
-                                step.set(1);
-                            }
-                        },
-                        "Continue"
-                    }
-                } else if current_step == 1 {
-                    button {
-                        class: "secondary",
-                        onclick: move |_| {
-                            error.set(String::new());
-                            step.set(0);
-                        },
-                        "Back"
-                    }
-                    button {
-                        class: "primary",
-                        onclick: move |_| {
-                            if pin().len() == 8 {
-                                error.set(String::new());
-                                step.set(2);
-                            } else {
-                                error.set(
-                                    "Enter the 8-digit PIN shown on the console.".to_string(),
-                                );
-                            }
-                        },
-                        "Continue"
-                    }
-                } else {
-                    button {
-                        class: "secondary",
-                        onclick: move |_| {
-                            error.set(String::new());
-                            step.set(1);
-                        },
-                        "Back"
-                    }
-                    button {
-                        class: "primary",
-                        onclick: move |_| {
-                            let entry_name = if name().trim().is_empty() {
-                                "PlayStation 5".to_string()
-                            } else {
-                                name().trim().to_string()
-                            };
-                            on_save.call(ConsoleEntry {
-                                name: entry_name,
-                                host: host().trim().to_string(),
-                                paired: false,
-                            });
-                        },
-                        "Save console"
-                    }
-                }
-                button {
-                    class: "ghost",
-                    onclick: move |_| on_cancel.call(()),
-                    "Cancel"
-                }
-            }
-        }
-        p { class: "note",
-            "Console networking is the next transport step; the loopback media session is already available."
         }
     }
 }
 
 #[component]
-fn PsnPage(on_back: EventHandler<()>) -> Element {
-    let mut status = use_signal(reflet_session::psn::status);
+fn PsnPage(
+    status: Signal<reflet_session::psn::PsnStatus>,
+    on_use: EventHandler<ConsoleEntry>,
+) -> Element {
+    let mut status = status;
     let mut summary = use_signal(|| None::<reflet_session::psn::PsnSummary>);
     let mut code = use_signal(String::new);
     let mut note = use_signal(|| {
         String::from(
-            "Sign in to PSN to list your consoles. The refresh token is stored locally, never in the app code.",
+            "Sign in with PlayStation Network to list the consoles linked to your account. Your credentials stay with Sony.",
         )
     });
     let mut busy = use_signal(|| false);
     let current = status();
     let connected = current.connected;
     let account = current.account_id.clone();
+    let online_id = current.online_id.clone();
     let consoles = summary().map(|value| value.consoles).unwrap_or_default();
     let signed_in = !account.is_empty();
 
@@ -772,107 +1322,108 @@ fn PsnPage(on_back: EventHandler<()>) -> Element {
                     h2 { "PSN account" }
                     p { class: "card-subtitle",
                         if signed_in {
-                            "Signed in as {account}."
+                            if !online_id.is_empty() {
+                                "Signed in as {online_id}."
+                            } else {
+                                "Signed in as {account}."
+                            }
                         } else {
                             "Connect your PSN account to discover your console."
                         }
                     }
                 }
-                if connected {
-                    span { class: "badge", "Session saved" }
-                }
             }
             div { class: "hairline" }
             div { class: "actions",
-                button {
-                    class: "primary",
-                    disabled: busy(),
-                    onclick: move |_| refresh_psn_session(status, summary, note, busy),
-                    if busy() { "Working…" } else { "Refresh consoles" }
-                }
-                button {
-                    class: "secondary",
-                    disabled: busy(),
-                    onclick: move |_| {
-                        match reflet_session::psn::open_authorize_url() {
-                            Ok(()) => note.set(
-                                "PSN sign-in opened in your browser. Sign in, then copy the full redirect URL (it contains code=…) below."
-                                    .to_string(),
-                            ),
-                            Err(error) => note.set(error),
-                        }
-                    },
-                    "Open PSN sign-in"
-                }
-                button {
-                    class: "secondary",
-                    disabled: busy(),
-                    onclick: move |_| match reflet_session::psn::clear() {
-                        Ok(()) => {
-                            summary.set(None);
-                            status.set(reflet_session::psn::status());
-                            note.set("PSN session removed from this computer.".to_string());
-                        }
-                        Err(error) => note.set(error),
-                    },
-                    "Sign out"
-                }
-                button {
-                    class: "ghost",
-                    onclick: move |_| on_back.call(()),
-                    "Back"
-                }
-            }
-            div { class: "field",
-                label { class: "field-label", r#for: "psn-code", "Redirect URL or authorization code" }
-                input {
-                    id: "psn-code",
-                    r#type: "text",
-                    placeholder: "https://remoteplay.dl.playstation.net/remoteplay/redirect?code=…",
-                    value: "{code}",
-                    aria_label: "PSN authorization code",
-                    oninput: move |event| code.set(event.value()),
-                }
-                p { class: "toggle-subtitle",
-                    "After signing in, paste the redirect URL (or just the code) here. The app exchanges it and stores only the refresh token locally."
-                }
-            }
-            div { class: "actions",
-                button {
-                    class: "primary",
-                    disabled: busy() || code().trim().is_empty(),
-                    onclick: move |_| {
-                        if busy() {
-                            return;
-                        }
-                        let value = code();
-                        busy.set(true);
-                        note.set("Exchanging PSN authorization code…".to_string());
-                        let mut status = status;
-                        let mut summary = summary;
-                        let mut note = note;
-                        let mut busy = busy;
-                        spawn(async move {
-                            let result = tokio::task::spawn_blocking(move || {
-                                reflet_session::psn::login_code(&value)
-                            })
-                            .await;
-                            match result {
-                                Ok(Ok(session)) => {
-                                    status.set(reflet_session::psn::status());
-                                    note.set(format!(
-                                        "PSN connected. {} console(s) found.",
-                                        session.consoles.len()
-                                    ));
-                                    summary.set(Some(session));
-                                }
-                                Ok(Err(error)) => note.set(error),
-                                Err(error) => note.set(format!("PSN task failed: {error}")),
+                if connected {
+                    button {
+                        class: "primary",
+                        disabled: busy(),
+                        onclick: move |_| refresh_psn_session(status, summary, note, busy),
+                        if busy() { "Working…" } else { "Refresh consoles" }
+                    }
+                    button {
+                        class: "secondary",
+                        disabled: busy(),
+                        onclick: move |_| match reflet_session::psn::clear() {
+                            Ok(()) => {
+                                summary.set(None);
+                                status.set(reflet_session::psn::status());
+                                note.set("PSN session removed from this computer.".to_string());
                             }
-                            busy.set(false);
-                        });
-                    },
-                    "Validate code"
+                            Err(error) => note.set(error),
+                        },
+                        "Sign out"
+                    }
+                } else {
+                    button {
+                        class: "primary",
+                        disabled: busy(),
+                        onclick: move |_| {
+                            match reflet_session::psn::open_authorize_url() {
+                                Ok(()) => note.set(
+                                    "PSN sign-in opened in your browser. Sign in, then copy the full redirect URL (it contains code=…) below."
+                                        .to_string(),
+                                ),
+                                Err(error) => note.set(error),
+                            }
+                        },
+                        "Open PSN sign-in"
+                    }
+                }
+            }
+            if !connected {
+                div { class: "field",
+                    label { class: "field-label", r#for: "psn-code", "Redirect URL or authorization code" }
+                    input {
+                        id: "psn-code",
+                        r#type: "text",
+                        placeholder: "https://remoteplay.dl.playstation.net/remoteplay/redirect?code=…",
+                        value: "{code}",
+                        aria_label: "PSN authorization code",
+                        oninput: move |event| code.set(event.value()),
+                    }
+                    p { class: "toggle-subtitle",
+                        "Paste the redirect URL or the authorization code shown by PlayStation."
+                    }
+                }
+                div { class: "actions",
+                    button {
+                        class: "primary",
+                        disabled: busy() || code().trim().is_empty(),
+                        onclick: move |_| {
+                            if busy() {
+                                return;
+                            }
+                            let value = code();
+                            busy.set(true);
+                            note.set("Exchanging PSN authorization code…".to_string());
+                            let mut status = status;
+                            let mut summary = summary;
+                            let mut note = note;
+                            let mut busy = busy;
+                            spawn(async move {
+                                let result = tokio::task::spawn_blocking(move || {
+                                    reflet_session::psn::login_code(&value)
+                                })
+                                .await;
+                                match result {
+                                    Ok(Ok(session)) => {
+                                        status.set(reflet_session::psn::status());
+                                        note.set(format!(
+                                            "PSN connected. {} console(s) found.",
+                                            session.consoles.len()
+                                        ));
+                                        summary.set(Some(session));
+                                    }
+                                    Ok(Err(error)) => note.set(error),
+                                    Err(error) => note.set(format!("PSN task failed: {error}")),
+                                }
+                                busy.set(false);
+                            });
+                        },
+                        "Validate code"
+                    }
                 }
             }
             if !consoles.is_empty() {
@@ -884,9 +1435,22 @@ fn PsnPage(on_back: EventHandler<()>) -> Element {
                             p { class: "toggle-title", "{console.name}" }
                             p { class: "psn-duid", "{console.duid}" }
                         }
-                        span {
-                            class: if console.remote_play_enabled { "badge" } else { "badge pending" },
-                            if console.remote_play_enabled { "Remote Play" } else { "Remote Play off" }
+                        button {
+                            class: "secondary",
+                            disabled: !console.remote_play_enabled,
+                            onclick: {
+                                let name = console.name.clone();
+                                let duid = console.duid.clone();
+                                let enabled = console.remote_play_enabled;
+                                move |_| on_use.call(ConsoleEntry {
+                                    name: name.clone(),
+                                    duid: duid.clone(),
+                                    paired: enabled,
+                                    psn: true,
+                                    host: String::new(),
+                                })
+                            },
+                            "Use on Home"
                         }
                     }
                 }
@@ -894,7 +1458,7 @@ fn PsnPage(on_back: EventHandler<()>) -> Element {
             p { class: "note", aria_live: "polite", "{note}" }
         }
         p { class: "note",
-            "PSN streaming (remote play data, WebSocket/holepunch and RUDP) is the next transport step; this page already authenticates the account and lists its consoles."
+            "Select a console to use it on Home. Play starts Remote Play for this console."
         }
     }
 }
@@ -926,15 +1490,155 @@ fn refresh_psn_session(
 }
 
 fn console_meta(console: &ConsoleEntry) -> String {
-    format!(
-        "{} · {}",
-        console.host,
-        if console.paired {
-            "Paired"
-        } else {
-            "Pairing pending"
+    if console.psn {
+        let tail = console
+            .duid
+            .get(console.duid.len().saturating_sub(8)..)
+            .unwrap_or(&console.duid);
+        format!("PlayStation Network · {tail}")
+    } else {
+        format!(
+            "{} · {}",
+            console.host,
+            if console.paired {
+                "Paired"
+            } else {
+                "Pairing pending"
+            }
+        )
+    }
+}
+
+fn console_address(console: &ConsoleEntry) -> String {
+    if console.psn {
+        "PlayStation Network".to_string()
+    } else if console.host.trim().is_empty() {
+        "No address".to_string()
+    } else {
+        console.host.clone()
+    }
+}
+
+#[component]
+fn PsnLogo() -> Element {
+    rsx! {
+        svg {
+            class: "psn-logo",
+            view_box: "0 0 24 24",
+            fill: "currentColor",
+            path {
+                d: "M8.985 2.596v17.548l3.915 1.261V6.688c0-.69.304-1.151.794-.991.636.181.76.814.76 1.505v5.876c2.441 1.193 4.362-.002 4.362-3.153 0-3.237-1.126-4.675-4.438-5.827-1.307-.448-3.728-1.186-5.39-1.502zm4.656 16.242l6.296-2.275c.715-.258.826-.625.246-.818-.586-.192-1.637-.139-2.357.123l-4.185 1.5V14.98l.24-.085s1.201-.42 2.913-.615c1.696-.18 3.792.03 5.437.661 1.848.601 2.04 1.472 1.576 2.072s-1.622 1.036-1.622 1.036l-8.544 3.107V18.84zM1.807 18.6c-1.9-.545-2.214-1.668-1.352-2.32.801-.586 2.16-1.052 2.16-1.052l5.615-2.013v2.313L4.205 17c-.705.271-.825.632-.239.826.586.195 1.637.15 2.343-.12L8.247 17v2.074c-.12.03-.256.044-.39.073-1.939.331-3.996.196-6.15-.038z"
+            }
         }
+    }
+}
+
+fn pairing_is_active(progress: &Option<PairingProgress>) -> bool {
+    matches!(
+        progress,
+        Some(PairingProgress::Attempt { .. }) | Some(PairingProgress::Stage(_))
     )
+}
+
+fn pairing_stage_label(stage: &PairingStage) -> &'static str {
+    match stage {
+        PairingStage::Preparing => "preparing",
+        PairingStage::SessionCreated => "session ready",
+        PairingStage::WebSocketConnected => "connected",
+        PairingStage::CommandSent => "starting Remote Play",
+        PairingStage::WaitingForConsole => "waiting for your PS5",
+        PairingStage::ConsoleJoined => "your PS5 joined",
+        PairingStage::CustomData1 => "finishing the connection",
+        PairingStage::ControlReady => "connection ready",
+        PairingStage::Registering => "registering your console",
+        PairingStage::Saving => "saving",
+    }
+}
+
+fn pairing_label(progress: &PairingProgress) -> String {
+    match progress {
+        PairingProgress::Attempt { current, total } => {
+            if *current == 0 {
+                "Pairing…".to_string()
+            } else {
+                format!("Pairing attempt {current}/{total}…")
+            }
+        }
+        PairingProgress::Stage(stage) => format!("Pairing: {}…", pairing_stage_label(stage)),
+        PairingProgress::Failed(error) => format!("Pairing failed: {}", friendly_error(error)),
+        PairingProgress::Succeeded => "Console paired.".to_string(),
+    }
+}
+
+fn friendly_error(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("did not join") {
+        "the PS5 did not join the session. Power-cycle the PS5 and try again.".to_string()
+    } else if lower.contains("rudp") || lower.contains("ctrl") || lower.contains("customdata") {
+        "the console stopped responding. Power-cycle the PS5 and try again.".to_string()
+    } else if lower.contains("connection refused") || lower.contains("9295") {
+        "the console refused the connection. Check that it is powered on and selected.".to_string()
+    } else if lower.contains("timed out") {
+        "the console did not respond. Check the connection and try again.".to_string()
+    } else if lower.contains("http 403") {
+        "PlayStation Network refused the session. Sign in again.".to_string()
+    } else if lower.contains("no console") {
+        "no console is selected. Choose one on Home.".to_string()
+    } else {
+        error.to_string()
+    }
+}
+
+fn session_progress(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    for line in lines.iter().rev() {
+        if line.contains("first video packet") || line.contains("stream: decoded") {
+            return Some("Streaming.".to_string());
+        }
+        if line.contains("psn-connect: connected")
+            || line.contains("console: connected")
+            || line.contains("STREAMINFO")
+        {
+            return Some("Connected. Starting the video stream…".to_string());
+        }
+        if line.contains("controller connection") {
+            return Some("Starting the video stream…".to_string());
+        }
+        if line.contains("remote play command") {
+            return Some("Starting Remote Play…".to_string());
+        }
+        if line.contains("client present") || line.contains("self join") {
+            return Some("Connecting to your PS5…".to_string());
+        }
+        if line.starts_with("psn-connect:") || line.starts_with("console:") {
+            return Some("Connecting…".to_string());
+        }
+    }
+    None
+}
+
+fn session_error(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && (line.contains("did not join")
+                    || line.contains("failed")
+                    || line.contains("error")
+                    || line.contains("refused")
+                    || line.contains("unavailable")
+                    || line.contains("timed out")
+                    || line.contains("panicked")
+                    || line.contains("HTTP 403"))
+        })
+        .map(friendly_error)
 }
 
 fn now_epoch() -> u64 {
@@ -962,12 +1666,24 @@ fn start_stream(
         volume: snapshot.volume,
         muted: snapshot.muted,
     };
-    match StreamProcess::launch(launch) {
+    let selected = snapshot.consoles.get(snapshot.selected);
+    let psn_duid = selected
+        .filter(|console| console.psn && !console.duid.is_empty())
+        .map(|console| console.duid.clone());
+    let launched = match &psn_duid {
+        Some(duid) => StreamProcess::launch_psn(launch, duid),
+        None => StreamProcess::launch(launch),
+    };
+    match launched {
         Ok(stream) => {
-            let host = snapshot
-                .consoles
-                .get(snapshot.selected)
-                .map(|console| console.host.clone())
+            let host = selected
+                .map(|console| {
+                    if console.psn {
+                        console.name.clone()
+                    } else {
+                        console.host.clone()
+                    }
+                })
                 .unwrap_or_default();
             settings.write().last_session = Some(LastSession {
                 host,
@@ -975,8 +1691,12 @@ fn start_stream(
             });
             process.set(Some(stream));
             note.set(
-                "Session started in the native window. If the console closes it, the reason is in Settings → Diagnostics."
-                    .to_string(),
+                if psn_duid.is_some() {
+                    "PSN Remote Play session starting in the native window. Progress is in Settings → Diagnostics."
+                } else {
+                    "Local session starting in the native window. If the console closes it, the reason is in Settings → Diagnostics."
+                }
+                .to_string(),
             );
         }
         Err(error) => note.set(format!("Could not start the stream: {error}")),

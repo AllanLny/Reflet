@@ -1,8 +1,11 @@
-//! Gamepad input through `gilrs`, mapped to the protocol controller state.
+//! Gamepad input mapped to the protocol controller state.
 //!
-//! gilrs exposes standard pad buttons and axes on all desktop platforms; the
-//! console expects the raw DualSense convention where the Y axis is negative
-//! when the stick is pushed up. Deadzone and int16 conversion live in
+//! On macOS the backend reads IOHID input reports directly, the same path the
+//! official Remote Play app uses; gilrs covers other
+//! platforms and acts as a fallback until the first HID report arrives.
+//!
+//! The console expects the raw DualSense convention where the Y axis is
+//! negative when the stick is pushed up. Deadzone and int16 conversion live in
 //! `reflet-core::input_mapping` so they stay identical everywhere.
 
 use gilrs::{Axis, Button, EventType, Gilrs};
@@ -11,6 +14,15 @@ use reflet_core::feedback::{
     OPTIONS, PS, PYRAMID, R1, R2, R3, SHARE, TOUCHPAD,
 };
 use reflet_core::input_mapping::{apply_deadzone, axis_to_int16};
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub mod service;
+#[cfg(target_os = "macos")]
+pub use macos::GamepadInput;
+#[cfg(target_os = "macos")]
+pub use service::{access_status, request_access, ControllerService, InputEvent};
 
 /// Maps a standard pad button to the protocol bit, if tracked.
 pub fn button_bit(button: Button) -> Option<u32> {
@@ -25,6 +37,8 @@ pub fn button_bit(button: Button) -> Option<u32> {
         Button::DPadDown => DPAD_DOWN,
         Button::LeftTrigger => L1,
         Button::RightTrigger => R1,
+        Button::LeftTrigger2 => L2,
+        Button::RightTrigger2 => R2,
         Button::LeftThumb => L3,
         Button::RightThumb => R3,
         Button::Start => OPTIONS,
@@ -34,19 +48,18 @@ pub fn button_bit(button: Button) -> Option<u32> {
     })
 }
 
-fn is_trigger(axis: Axis) -> bool {
-    matches!(axis, Axis::LeftZ | Axis::RightZ)
-}
-
-/// Live gamepad reader.
-pub struct GamepadInput {
+/// Live gilrs-backed gamepad reader.
+///
+/// Non-macOS platforms use it directly; macOS uses it only when the IOHID
+/// backend cannot open or has not received a report yet.
+pub struct GilrsGamepadInput {
     gilrs: Gilrs,
     state: ControllerState,
     left_raw: (f64, f64),
     right_raw: (f64, f64),
 }
 
-impl GamepadInput {
+impl GilrsGamepadInput {
     /// Opens gilrs, returning `None` when the platform backend is unavailable.
     pub fn new() -> Option<Self> {
         Gilrs::new().ok().map(|gilrs| Self {
@@ -65,6 +78,10 @@ impl GamepadInput {
             .map(|(_, pad)| format!("{:?}", pad.name()))
     }
 
+    /// Applies a console output event. gilrs has no portable DualSense
+    /// output path, so this is a no-op on non-macOS backends.
+    pub fn apply_output(&mut self, _event: reflet_core::feedback::ControllerOutput) {}
+
     /// Drains pending events and returns the current state.
     pub fn poll(&mut self) -> ControllerState {
         while let Some(event) = self.gilrs.next_event() {
@@ -73,10 +90,20 @@ impl GamepadInput {
                     if let Some(bit) = button_bit(button) {
                         self.state.buttons |= bit;
                     }
+                    match button {
+                        Button::LeftTrigger2 => self.state.l2 = 255,
+                        Button::RightTrigger2 => self.state.r2 = 255,
+                        _ => {}
+                    }
                 }
                 EventType::ButtonReleased(button, _) => {
                     if let Some(bit) = button_bit(button) {
                         self.state.buttons &= !bit;
+                    }
+                    match button {
+                        Button::LeftTrigger2 => self.state.l2 = 0,
+                        Button::RightTrigger2 => self.state.r2 = 0,
+                        _ => {}
                     }
                 }
                 EventType::AxisChanged(axis, value, _) => self.apply_axis(axis, value),
@@ -106,18 +133,23 @@ impl GamepadInput {
                 self.right_raw.1 = -value;
                 self.update_right_stick();
             }
-            _ if is_trigger(axis) => {
+            Axis::LeftZ | Axis::RightZ => {
                 let scaled = (value.clamp(0.0, 1.0) * 255.0) as u8;
-                match axis {
-                    Axis::LeftZ => {
-                        self.state.l2 = self.state.l2.max(scaled);
-                        self.state.buttons |= if scaled > 0 { L2 } else { 0 };
+                let threshold = reflet_core::input_mapping::TRIGGER_THRESHOLD;
+                if matches!(axis, Axis::LeftZ) {
+                    self.state.l2 = scaled;
+                    if scaled >= threshold {
+                        self.state.buttons |= L2;
+                    } else {
+                        self.state.buttons &= !L2;
                     }
-                    Axis::RightZ => {
-                        self.state.r2 = self.state.r2.max(scaled);
-                        self.state.buttons |= if scaled > 0 { R2 } else { 0 };
+                } else {
+                    self.state.r2 = scaled;
+                    if scaled >= threshold {
+                        self.state.buttons |= R2;
+                    } else {
+                        self.state.buttons &= !R2;
                     }
-                    _ => {}
                 }
             }
             _ => {}
@@ -139,6 +171,10 @@ impl GamepadInput {
     }
 }
 
+/// Gamepad backend used on non-macOS platforms (gilrs).
+#[cfg(not(target_os = "macos"))]
+pub type GamepadInput = GilrsGamepadInput;
+
 /// Maps a touchpad-like button the platform exposes separately.
 pub fn touchpad_bit() -> Option<u32> {
     Some(TOUCHPAD)
@@ -158,12 +194,12 @@ mod tests {
         assert_eq!(button_bit(Button::Select), Some(SHARE));
         assert_eq!(button_bit(Button::LeftTrigger), Some(L1));
         assert_eq!(button_bit(Button::RightTrigger), Some(R1));
+        assert_eq!(button_bit(Button::LeftTrigger2), Some(L2));
+        assert_eq!(button_bit(Button::RightTrigger2), Some(R2));
     }
 
     #[test]
-    fn touchpad_and_trigger_axes_are_not_digital_buttons() {
-        assert_eq!(button_bit(Button::LeftTrigger2), None);
-        assert_eq!(button_bit(Button::RightTrigger2), None);
+    fn touchpad_is_exposed_separately() {
         assert_eq!(touchpad_bit(), Some(TOUCHPAD));
     }
 }

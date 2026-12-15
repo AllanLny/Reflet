@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub enum QualityPreset {
     /// 1080p60, 25 Mbit/s, HDR.
     Balanced,
-    /// 1080p60, 50 Mbit/s, HDR.
+    /// 1080p60, 96 Mbit/s, HDR.
     Performance,
     /// 720p60, 15 Mbit/s, no HDR.
     DataSaver,
@@ -32,8 +32,8 @@ impl QualityPreset {
     /// One-line description.
     pub fn summary(self) -> &'static str {
         match self {
-            Self::Balanced => "1080p · 60 fps · 25 Mbit/s · HDR",
-            Self::Performance => "1080p · 60 fps · 50 Mbit/s · HDR",
+            Self::Balanced => "1080p · 60 fps · 25 Mbit/s",
+            Self::Performance => "1080p · 60 fps · 50 Mbit/s",
             Self::DataSaver => "720p · 60 fps · 15 Mbit/s",
         }
     }
@@ -46,14 +46,14 @@ impl QualityPreset {
                 height: 1080,
                 fps: 60,
                 bitrate_kbps: 25_000,
-                hdr: true,
+                hdr: false,
             },
             Self::Performance => QualitySettings {
                 width: 1920,
                 height: 1080,
                 fps: 60,
                 bitrate_kbps: 50_000,
-                hdr: true,
+                hdr: false,
             },
             Self::DataSaver => QualitySettings {
                 width: 1280,
@@ -107,9 +107,9 @@ mod tests {
     }
 
     #[test]
-    fn performance_is_the_50_mbps_hdr_preset() {
+    fn performance_is_the_50_mbps_sdr_preset() {
         let settings = QualityPreset::Performance.settings();
         assert_eq!(settings.bitrate_kbps, 50_000);
-        assert!(settings.hdr);
+        assert!(!settings.hdr);
     }
 }

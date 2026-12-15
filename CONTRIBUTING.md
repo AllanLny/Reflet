@@ -16,7 +16,6 @@ Thanks for your interest in Reflet.
 ## Toolchain
 
 - Rust stable, pinned by `rust-toolchain.toml` (rustfmt and clippy).
-- CMake 3.20+ for the legacy C++ reference under `legacy/`.
 
 ## Commands
 

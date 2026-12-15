@@ -6,7 +6,14 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Resend timeout for buffered ctrl messages (chiaki rudpsendbuffer.c).
+const RUDP_RESEND_TIMEOUT_MS: u64 = 400;
+/// Give-up threshold for buffered ctrl messages (chiaki RUDP_DATA_RESEND_TRIES_MAX).
+const RUDP_RESEND_TRIES_MAX: u64 = 25;
+/// Buffered ctrl message slots (chiaki RUDP_SEND_BUFFER_SIZE).
+const RUDP_SEND_BUFFER_SIZE: usize = 16;
 
 /// RUDP packet type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +158,11 @@ fn random_u32() -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
+/// Wrapping u16 compare (chiaki chiaki_seq_num_16_lt).
+fn seq_num_16_lt(a: u16, b: u16) -> bool {
+    (a.wrapping_sub(b) as i16) < 0
+}
+
 /// Encodes one RUDP message and its nested message.
 pub fn encode_rudp_message(message: &RudpMessage) -> Result<Vec<u8>, RudpError> {
     if message.data.len() > 0x0FFF - RUDP_HEADER_SIZE {
@@ -185,8 +197,12 @@ pub fn decode_rudp_message(datagram: &[u8]) -> Result<RudpMessage, RudpError> {
     if be32(&datagram[2..]) != RUDP_CONSTANT {
         return Err(RudpError::Protocol("invalid RUDP constant".into()));
     }
-    let packet_type = RudpPacketType::try_from(be16(&datagram[6..]))?;
+    let raw_type = be16(&datagram[6..]);
+    let packet_type = RudpPacketType::try_from(raw_type).unwrap_or(RudpPacketType::Unknown);
     let mut message = RudpMessage::new(packet_type);
+    // Preserve the raw subtype: callers such as the stream switch inspect it
+    // for CTRL messages carried by 0x12/0x26/0x36 packets.
+    message.subtype = (raw_type >> 8) as u8;
     message.data = datagram[RUDP_HEADER_SIZE..declared].to_vec();
     if message.data.len() >= 2 {
         message.remote_counter = be16(&message.data).wrapping_add(1);
@@ -215,6 +231,20 @@ pub struct Rudp<T: RudpTransport> {
     transport: T,
     counter: u16,
     header: u32,
+    /// Ctrl messages waiting for their ack (chiaki ChiakiRudpSendBuffer).
+    pending: Vec<PendingCtrl>,
+}
+
+/// One buffered ctrl message (chiaki ChiakiRudpSendBufferPacket).
+struct PendingCtrl {
+    /// Push key: the message counter + 1, which the console's ack carries.
+    seq: u16,
+    /// Resend attempts so far.
+    tries: u64,
+    /// Last send time (resend after RUDP_RESEND_TIMEOUT_MS).
+    last_send: Instant,
+    /// The exact serialized bytes to retransmit.
+    buf: Vec<u8>,
 }
 
 impl<T: RudpTransport> Rudp<T> {
@@ -226,6 +256,7 @@ impl<T: RudpTransport> Rudp<T> {
             transport,
             counter,
             header,
+            pending: Vec::new(),
         }
     }
 
@@ -298,14 +329,27 @@ impl<T: RudpTransport> Rudp<T> {
         self.transport.send(&encoded)
     }
 
-    /// Sends a CTRL message.
+    /// Sends a CTRL message and buffers it until the console acks it
+    /// (chiaki chiaki_rudp_send_ctrl_message: resends the identical bytes
+    /// until the ack arrives, because a reply lost over PSN starves the
+    /// console's heartbeat watchdog).
     pub fn send_ctrl_message(&mut self, message: &[u8]) -> Result<(), RudpError> {
         let counter = self.next_counter();
         let mut frame = RudpMessage::new(RudpPacketType::CtrlMessage);
         put_u16(&mut frame.data, counter);
         frame.data.extend_from_slice(message);
         let encoded = encode_rudp_message(&frame)?;
-        self.transport.send(&encoded)
+        self.transport.send(&encoded)?;
+        self.pending.push(PendingCtrl {
+            seq: counter.wrapping_add(1),
+            tries: 0,
+            last_send: Instant::now(),
+            buf: encoded,
+        });
+        if self.pending.len() > RUDP_SEND_BUFFER_SIZE {
+            self.pending.remove(0);
+        }
+        Ok(())
     }
 
     /// Sends the stream-switch CTRL frame.
@@ -333,13 +377,62 @@ impl<T: RudpTransport> Rudp<T> {
         self.transport.send(data)
     }
 
-    /// Receives and decodes one message.
+    /// Receives and decodes one message, resending buffered ctrl messages
+    /// that have not been acked yet.
     pub fn recv(&mut self, timeout: Duration) -> Result<RudpMessage, RudpError> {
+        self.service_pending();
         let datagram = self.transport.recv(timeout)?;
-        decode_rudp_message(&datagram)
+        let message = decode_rudp_message(&datagram)?;
+        if message.packet_type == RudpPacketType::Ack && message.data.len() >= 4 {
+            let acked = be16(&message.data[2..4]);
+            self.ack_pending(acked);
+        }
+        Ok(message)
     }
 
-    /// Sends one request and waits for the matching response.
+    /// Retransmits buffered ctrl messages whose ack is late (chiaki
+    /// rudp_send_buffer_resend): identical bytes, give-up after
+    /// RUDP_RESEND_TRIES_MAX tries.
+    fn service_pending(&mut self) {
+        let now = Instant::now();
+        let mut i = 0;
+        while i < self.pending.len() {
+            if now.duration_since(self.pending[i].last_send)
+                < Duration::from_millis(RUDP_RESEND_TIMEOUT_MS)
+            {
+                i += 1;
+                continue;
+            }
+            if self.pending[i].tries >= RUDP_RESEND_TRIES_MAX {
+                eprintln!("rudp: ctrl ack gave up (seq {})", self.pending[i].seq);
+                self.pending.remove(i);
+                continue;
+            }
+            let buf = self.pending[i].buf.clone();
+            if let Err(error) = self.transport.send(&buf) {
+                eprintln!("rudp: ctrl resend failed: {error}");
+            }
+            self.pending[i].last_send = now;
+            self.pending[i].tries += 1;
+            i += 1;
+        }
+    }
+
+    /// Drops buffered messages covered by one cumulative ack (chiaki
+    /// chiaki_rudp_send_buffer_ack).
+    fn ack_pending(&mut self, acked: u16) {
+        self.pending.retain(|entry| {
+            let covered = entry.seq == acked || seq_num_16_lt(entry.seq, acked);
+            !covered
+        });
+    }
+
+    /// Number of buffered ctrl messages (trace value).
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Sends the stream-switch CTRL frame.
     pub fn send_recv(
         &mut self,
         data: &[u8],
@@ -537,10 +630,71 @@ mod tests {
     }
 
     #[test]
+    fn decodes_unknown_types_for_the_stream_switch() {
+        let mut datagram = Vec::new();
+        datagram.extend((0xC000u16 | (RUDP_HEADER_SIZE as u16 + 2)).to_be_bytes());
+        datagram.extend(RUDP_CONSTANT.to_be_bytes());
+        datagram.extend(0x242Cu16.to_be_bytes());
+        datagram.extend([0_u8, 0]);
+        let message = decode_rudp_message(&datagram).expect("decode");
+        assert_eq!(message.packet_type, RudpPacketType::Unknown);
+        assert_eq!(message.subtype, 0x24);
+    }
+
+    #[test]
     fn malformed_frames_are_rejected() {
         assert!(decode_rudp_message(&[]).is_err());
         let mut encoded = encode_rudp_message(&RudpMessage::new(RudpPacketType::Ack)).unwrap();
         encoded[2] ^= 0xff;
         assert!(decode_rudp_message(&encoded).is_err());
+    }
+
+    #[test]
+    fn seq_num_16_lt_wraps() {
+        assert!(seq_num_16_lt(0, 1));
+        assert!(seq_num_16_lt(0xffff, 0));
+        assert!(!seq_num_16_lt(1, 0));
+        assert!(!seq_num_16_lt(5, 5));
+    }
+
+    #[test]
+    fn ctrl_buffer_acks_cumulatively() {
+        let mut rudp = Rudp::new(QueueTransport::default());
+        for seq in [100_u16, 101, 102] {
+            rudp.pending.push(PendingCtrl {
+                seq,
+                tries: 0,
+                last_send: Instant::now(),
+                buf: vec![],
+            });
+        }
+        rudp.ack_pending(101);
+        assert_eq!(rudp.pending.len(), 1);
+        assert_eq!(rudp.pending[0].seq, 102);
+    }
+
+    #[test]
+    fn ctrl_buffer_gives_up_after_max_tries() {
+        let mut rudp = Rudp::new(QueueTransport::default());
+        rudp.pending.push(PendingCtrl {
+            seq: 7,
+            tries: RUDP_RESEND_TRIES_MAX,
+            last_send: Instant::now() - Duration::from_secs(10),
+            buf: vec![],
+        });
+        rudp.service_pending();
+        assert!(rudp.pending.is_empty());
+    }
+
+    #[test]
+    fn ctrl_buffer_keeps_identical_bytes_on_resend() {
+        let mut rudp = Rudp::new(QueueTransport::default());
+        rudp.send_ctrl_message(b"heartbeat").expect("send");
+        assert_eq!(rudp.pending_count(), 1);
+        let original = rudp.pending[0].buf.clone();
+        rudp.pending[0].last_send = Instant::now() - Duration::from_secs(10);
+        rudp.service_pending();
+        assert_eq!(rudp.pending[0].buf, original);
+        assert_eq!(rudp.pending[0].tries, 1);
     }
 }

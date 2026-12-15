@@ -1,7 +1,7 @@
 //! Persisted UI settings.
 //!
 //! Settings live in the per-user data directory so the app reopens where it
-//! left off. The console PIN is deliberately not part of this file.
+//! left off.
 
 use std::path::{Path, PathBuf};
 
@@ -10,14 +10,19 @@ use serde::{Deserialize, Serialize};
 use crate::state::{QualityPreset, QualitySettings};
 
 /// A console saved by the onboarding wizard.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConsoleEntry {
     /// Display name.
     pub name: String,
-    /// Network address entered by the user.
+    /// Network address for a local console; empty for a PSN console.
     pub host: String,
     /// Whether the console finished the remote-play handshake.
     pub paired: bool,
+    /// PSN device unique id.
+    pub duid: String,
+    /// Whether this console is reached through PSN.
+    pub psn: bool,
 }
 
 /// Last session used for quick relaunch.
@@ -51,9 +56,11 @@ pub struct UiSettings {
 
 impl Default for UiSettings {
     fn default() -> Self {
+        let mut quality = QualityPreset::Balanced.settings();
+        quality.hdr = false;
         Self {
             theme: "auto".to_string(),
-            quality: QualityPreset::Performance.settings(),
+            quality,
             volume: 80,
             muted: false,
             consoles: Vec::new(),
@@ -111,13 +118,16 @@ impl UiSettings {
             .map_err(|error| format!("cannot replace {}: {error}", path.display()))
     }
 
-    /// Adds a console, or updates the entry with the same address.
+    /// Adds a console, or updates the entry with the same address/DUID.
     pub fn upsert_console(&mut self, entry: ConsoleEntry) {
-        if let Some(index) = self
-            .consoles
-            .iter()
-            .position(|console| console.host == entry.host)
-        {
+        let matches = |console: &ConsoleEntry| {
+            if entry.psn {
+                console.psn && !entry.duid.is_empty() && console.duid == entry.duid
+            } else {
+                !console.psn && console.host == entry.host
+            }
+        };
+        if let Some(index) = self.consoles.iter().position(matches) {
             self.consoles[index] = entry;
             self.selected = index;
         } else {
@@ -142,8 +152,17 @@ impl UiSettings {
         if !matches!(self.theme.as_str(), "light" | "auto" | "dark") {
             self.theme = "auto".to_string();
         }
-        self.consoles
-            .retain(|console| !console.host.trim().is_empty());
+        self.consoles.retain(|console| {
+            (console.psn && !console.duid.trim().is_empty())
+                || (!console.psn && !console.host.trim().is_empty())
+        });
+        // A PSN console is the primary path. Drop stale, unpaired local entries
+        // left by the old manual onboarding so Play cannot silently use the
+        // closed local control port instead.
+        if self.consoles.iter().any(|console| console.psn) {
+            self.consoles
+                .retain(|console| console.psn || console.paired);
+        }
         if self.selected >= self.consoles.len() {
             self.selected = 0;
         }
@@ -198,6 +217,7 @@ mod tests {
             name: "Living room".to_string(),
             host: "192.168.1.50".to_string(),
             paired: false,
+            ..ConsoleEntry::default()
         });
         settings.save_to(&path).expect("save");
         let loaded = UiSettings::load_from(&path).expect("load");
@@ -234,11 +254,13 @@ mod tests {
             name: "PS5".to_string(),
             host: "10.0.0.2".to_string(),
             paired: false,
+            ..ConsoleEntry::default()
         });
         settings.upsert_console(ConsoleEntry {
             name: "Renamed".to_string(),
             host: "10.0.0.2".to_string(),
             paired: true,
+            ..ConsoleEntry::default()
         });
         assert_eq!(settings.consoles.len(), 1);
         assert_eq!(settings.consoles[0].name, "Renamed");
@@ -252,6 +274,7 @@ mod tests {
             name: "PS5".to_string(),
             host: "10.0.0.2".to_string(),
             paired: false,
+            ..ConsoleEntry::default()
         });
         settings.volume = 10;
         settings.theme = "dark".to_string();
@@ -259,6 +282,76 @@ mod tests {
         assert_eq!(settings.volume, 80);
         assert_eq!(settings.theme, "auto");
         assert_eq!(settings.consoles.len(), 1);
+    }
+
+    #[test]
+    fn upserts_psn_consoles_by_duid() {
+        let mut settings = UiSettings::default();
+        settings.upsert_console(ConsoleEntry {
+            name: "PS5-379".to_string(),
+            duid: "ABC".to_string(),
+            psn: true,
+            paired: true,
+            ..ConsoleEntry::default()
+        });
+        settings.upsert_console(ConsoleEntry {
+            name: "PS5-379 renamed".to_string(),
+            duid: "ABC".to_string(),
+            psn: true,
+            paired: true,
+            ..ConsoleEntry::default()
+        });
+        settings.upsert_console(ConsoleEntry {
+            name: "Local".to_string(),
+            host: String::new(),
+            ..ConsoleEntry::default()
+        });
+        assert_eq!(settings.consoles.len(), 2);
+        assert_eq!(settings.consoles[0].name, "PS5-379 renamed");
+        assert_eq!(settings.selected, 1);
+    }
+
+    #[test]
+    fn keeps_psn_entries_without_a_local_host() {
+        let mut settings = UiSettings::default();
+        settings.upsert_console(ConsoleEntry {
+            name: "PS5-379".to_string(),
+            duid: "ABC".to_string(),
+            psn: true,
+            ..ConsoleEntry::default()
+        });
+        let path = temp_path("psn-keep");
+        settings.save_to(&path).expect("save");
+        let loaded = UiSettings::load_from(&path).expect("load");
+        assert_eq!(loaded.consoles.len(), 1);
+        assert!(loaded.consoles[0].psn);
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn drops_stale_local_entries_when_a_psn_console_exists() {
+        let mut settings = UiSettings {
+            consoles: vec![
+                ConsoleEntry {
+                    name: "PS5-379".to_string(),
+                    host: "192.168.1.171".to_string(),
+                    paired: false,
+                    ..ConsoleEntry::default()
+                },
+                ConsoleEntry {
+                    name: "PS5-379".to_string(),
+                    duid: "ABC".to_string(),
+                    psn: true,
+                    paired: true,
+                    ..ConsoleEntry::default()
+                },
+            ],
+            ..UiSettings::default()
+        };
+        settings.sanitize();
+        assert_eq!(settings.consoles.len(), 1);
+        assert!(settings.consoles[0].psn);
+        assert_eq!(settings.selected, 0);
     }
 
     #[test]

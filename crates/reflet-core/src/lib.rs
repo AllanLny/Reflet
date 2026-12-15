@@ -6,10 +6,13 @@
 //! crate.
 
 pub mod audio_header;
+pub mod audio_levels;
 pub mod crypto;
 pub mod ctrl;
 pub mod ecdh;
+pub mod fec;
 pub mod feedback;
+pub mod feedback_sender;
 pub mod gkcrypt;
 pub mod http;
 pub mod input_mapping;
@@ -17,6 +20,7 @@ pub mod launch_spec;
 pub mod messages;
 pub mod protobuf;
 pub mod rpcrypt;
+pub mod stream_controls;
 pub mod takion;
 pub mod video_frame;
 

@@ -34,7 +34,7 @@ impl Default for LaunchSettings {
             height: 1080,
             fps: 60,
             bitrate_kbps: 25_000,
-            hdr: true,
+            hdr: false,
             volume: 80,
             muted: false,
         }
@@ -61,22 +61,21 @@ pub struct StreamProcess {
 impl StreamProcess {
     /// Starts the stream process with the requested quality and audio.
     pub fn launch(settings: LaunchSettings) -> Result<Self, String> {
+        Self::launch_with_psn(settings, None)
+    }
+
+    /// Starts the stream process for a PSN console.
+    pub fn launch_psn(settings: LaunchSettings, console_duid: &str) -> Result<Self, String> {
+        Self::launch_with_psn(settings, Some(console_duid))
+    }
+
+    fn launch_with_psn(
+        settings: LaunchSettings,
+        psn_console_duid: Option<&str>,
+    ) -> Result<Self, String> {
         let executable = std::env::current_exe()
             .map_err(|error| format!("cannot locate the app executable: {error}"))?;
-        let mut command = Command::new(executable);
-        command
-            .arg("--stream")
-            .env("REFLET_VOLUME", settings.volume.min(100).to_string())
-            .env("REFLET_WIDTH", settings.width.to_string())
-            .env("REFLET_HEIGHT", settings.height.to_string())
-            .env("REFLET_FPS", settings.fps.to_string())
-            .env("REFLET_BITRATE", settings.bitrate_kbps.to_string())
-            .env("REFLET_HDR", if settings.hdr { "1" } else { "0" });
-        if settings.muted {
-            command.env("REFLET_MUTED", "1");
-        } else {
-            command.env_remove("REFLET_MUTED");
-        }
+        let mut command = stream_command(&executable, &settings, psn_console_duid);
         let log = crate::logging::create_session_log(settings.volume, settings.muted).ok();
         if let Some((_, file)) = &log {
             if let Ok(stdout) = file.try_clone() {
@@ -118,8 +117,67 @@ impl StreamProcess {
     }
 }
 
+fn stream_command(
+    executable: &Path,
+    settings: &LaunchSettings,
+    psn_console_duid: Option<&str>,
+) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .arg("--stream")
+        .env("REFLET_VOLUME", settings.volume.min(100).to_string())
+        .env("REFLET_WIDTH", settings.width.to_string())
+        .env("REFLET_HEIGHT", settings.height.to_string())
+        .env("REFLET_FPS", settings.fps.to_string())
+        .env("REFLET_BITRATE", settings.bitrate_kbps.to_string())
+        .env("REFLET_HDR", if settings.hdr { "1" } else { "0" });
+    if settings.muted {
+        command.env("REFLET_MUTED", "1");
+    } else {
+        command.env_remove("REFLET_MUTED");
+    }
+    if let Some(duid) = psn_console_duid {
+        command.env("REFLET_PSN_CONSOLE_DUID", duid);
+    } else {
+        command.env_remove("REFLET_PSN_CONSOLE_DUID");
+    }
+    command
+}
+
 impl Drop for StreamProcess {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn environment<'a>(command: &'a Command, name: &str) -> Option<&'a std::ffi::OsStr> {
+        command
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new(name))
+            .and_then(|(_, value)| value)
+    }
+
+    #[test]
+    fn psn_launch_passes_the_console_duid() {
+        let command = stream_command(
+            Path::new("reflet"),
+            &LaunchSettings::default(),
+            Some("00000007000a"),
+        );
+        assert_eq!(
+            environment(&command, "REFLET_PSN_CONSOLE_DUID"),
+            Some(std::ffi::OsStr::new("00000007000a"))
+        );
+        assert!(command.get_args().any(|arg| arg == "--stream"));
+    }
+
+    #[test]
+    fn local_launch_removes_a_stale_psn_duid() {
+        let command = stream_command(Path::new("reflet"), &LaunchSettings::default(), None);
+        assert!(environment(&command, "REFLET_PSN_CONSOLE_DUID").is_none());
     }
 }

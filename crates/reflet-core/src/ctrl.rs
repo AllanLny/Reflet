@@ -1,8 +1,8 @@
 //! Console CTRL channel over the control TCP port.
 //!
 //! The channel carries 8-byte framed messages whose payloads are RpCrypt
-//! encrypted with per-direction counters. The session pins the PIN and
-//! SESSION_ID exchange on top of this framing.
+//! encrypted with per-direction counters. The session drives the SESSION_ID
+//! exchange on top of this framing.
 
 use std::time::Duration;
 
@@ -17,10 +17,11 @@ pub const CTRL_HEARTBEAT_REQUEST: u16 = 0xfe;
 pub const CTRL_HEARTBEAT_REPLY: u16 = 0x1fe;
 /// PIN request.
 pub const CTRL_LOGIN_PIN_REQUEST: u16 = 0x4;
-/// PIN reply carrying the ASCII digits.
-pub const CTRL_LOGIN_PIN_REPLY: u16 = 0x8004;
 /// Login state notification.
 pub const CTRL_LOGIN: u16 = 0x5;
+/// Host challenge (8-byte nonce). Asobi parses and validates it (kind < 4)
+/// but sends no reply for the 8-byte form; chiaki ignores unknown ctrl types.
+pub const CTRL_CHALLENGE_REQUEST: u16 = 0x41;
 
 /// CTRL frame header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +62,14 @@ pub struct CtrlMessage {
     pub message_type: u16,
     /// Decrypted payload.
     pub payload: Vec<u8>,
+}
+
+/// Control link used by the session (TCP for LAN, RUDP for PSN).
+pub trait CtrlLink: Send {
+    /// Sends one CTRL message.
+    fn send(&mut self, message_type: u16, payload: &[u8]) -> Result<(), String>;
+    /// Receives one CTRL message.
+    fn recv(&mut self, timeout: Duration) -> Result<CtrlMessage, String>;
 }
 
 /// Encryption counters and framing state for the TCP control channel.
@@ -166,12 +175,30 @@ impl CtrlChannel {
     }
 }
 
-/// Parses a SESSION_ID payload: `0x4a` followed by at least 24 alphanumerics.
+impl CtrlLink for CtrlChannel {
+    fn send(&mut self, message_type: u16, payload: &[u8]) -> Result<(), String> {
+        CtrlChannel::send(self, message_type, payload)
+    }
+
+    fn recv(&mut self, timeout: Duration) -> Result<CtrlMessage, String> {
+        CtrlChannel::recv(self, timeout)
+    }
+}
+
+/// Parses a CTRL SESSION_ID payload with chiaki-ng's validation rules.
+///
+/// The first byte is the size marker. chiaki accepts any marker (logging a
+/// warning when it is not `0x4a`) and validates the remaining 24-78 bytes as
+/// alphanumeric. Requiring `0x4a` and accepting printable `+`/`/` made every
+/// real PSN console id fall back to an invented one.
 pub fn parse_session_id(payload: &[u8]) -> Option<String> {
-    if payload.len() < 25 || payload[0] != 0x4a {
+    if payload.len() < 2 {
         return None;
     }
     let id = &payload[1..];
+    if id.len() < 24 || id.len() >= 79 {
+        return None;
+    }
     if !id.iter().all(u8::is_ascii_alphanumeric) {
         return None;
     }
@@ -196,17 +223,40 @@ mod tests {
     }
 
     #[test]
-    fn session_id_payload_is_validated() {
+    fn session_id_payload_matches_chiaki_validation() {
+        let id = "17966476686CszF3h1ziXgTAQTIFmPr2hpqQo4Q0y5k4QoKKmSU3RMpsIW1IJw7MqtP7JkMwl";
+
         let mut payload = vec![0x4a];
-        payload.extend_from_slice(b"abcdefghijklmnopqrstuvwxyz");
-        assert_eq!(
-            parse_session_id(&payload).as_deref(),
-            Some("abcdefghijklmnopqrstuvwxyz")
-        );
-        payload[0] = 0x4b;
-        assert!(parse_session_id(&payload).is_none());
+        payload.extend_from_slice(id.as_bytes());
+        assert_eq!(parse_session_id(&payload).as_deref(), Some(id));
+
+        // chiaki accepts a different first byte after logging a warning.
+        let mut alternate_marker = vec![0x00];
+        alternate_marker.extend_from_slice(id.as_bytes());
+        assert_eq!(parse_session_id(&alternate_marker).as_deref(), Some(id));
+
+        // chiaki only accepts alphanumeric ids; base64 specials are invalid.
+        let mut special = vec![0x4a];
+        special.extend_from_slice(b"abcdefghijklmnopqrstuvwx/+");
+        assert!(parse_session_id(&special).is_none());
+
         let mut short = vec![0x4a];
-        short.extend_from_slice(b"abc");
+        short.extend_from_slice(b"abcdefghijklmnopqrstuvw");
         assert!(parse_session_id(&short).is_none());
+
+        let mut min = vec![0x4a];
+        min.extend_from_slice(b"abcdefghijklmnopqrstuvwx");
+        assert_eq!(parse_session_id(&min).unwrap().len(), 24);
+
+        let mut max = vec![0x4a];
+        max.extend_from_slice(&[b'a'; 78]);
+        assert_eq!(parse_session_id(&max).unwrap().len(), 78);
+
+        let mut too_long = vec![0x4a];
+        too_long.extend_from_slice(&[b'a'; 79]);
+        assert!(parse_session_id(&too_long).is_none());
+
+        assert!(parse_session_id(&[]).is_none());
+        assert!(parse_session_id(&[0x4a]).is_none());
     }
 }
