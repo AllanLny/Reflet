@@ -292,9 +292,43 @@ impl VideoDecoder for NullDecoder {
 
 #[cfg(test)]
 mod tests {
+    use reflet_core::video_frame::PixelFormat;
+
     use super::*;
 
     const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/hevc_64x64.h265");
+
+    fn mean_rgb_difference(frame: &VideoFrame, reference: &VideoFrame) -> f64 {
+        let (actual_pixels, _) = frame.pixels.as_chunks::<4>();
+        let (wanted_pixels, _) = reference.pixels.as_chunks::<4>();
+        let difference: u64 = actual_pixels
+            .iter()
+            .zip(wanted_pixels.iter())
+            .map(|(actual, wanted)| {
+                let [red, green, blue] = match frame.format {
+                    PixelFormat::Rgba8 => [actual[0], actual[1], actual[2]],
+                    PixelFormat::Bgra8 => [actual[2], actual[1], actual[0]],
+                };
+                u64::from(red.abs_diff(wanted[0]))
+                    + u64::from(green.abs_diff(wanted[1]))
+                    + u64::from(blue.abs_diff(wanted[2]))
+            })
+            .sum();
+        difference as f64 / (frame.pixels.len() / 4 * 3) as f64
+    }
+
+    #[test]
+    fn mean_difference_respects_rgba_and_bgra_channel_order() {
+        let rgba = [10_u8, 60, 200, 255, 255, 128, 0, 255];
+        let bgra = [200_u8, 60, 10, 255, 0, 128, 255, 255];
+        let reference = VideoFrame::new(2, 1, rgba.to_vec()).expect("reference");
+        let same = VideoFrame::new(2, 1, rgba.to_vec()).expect("rgba");
+        let swapped = VideoFrame::new(2, 1, bgra.to_vec())
+            .expect("bgra")
+            .with_format(PixelFormat::Bgra8);
+        assert_eq!(mean_rgb_difference(&same, &reference), 0.0);
+        assert_eq!(mean_rgb_difference(&swapped, &reference), 0.0);
+    }
 
     fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
         let mut nals = Vec::new();
@@ -399,18 +433,7 @@ mod tests {
         for (frame, expected) in frames.iter().zip(reference.iter()) {
             assert_eq!((frame.width, frame.height), (64, 64));
             assert_eq!(frame.pixels.len(), 64 * 64 * 4);
-            let (actual_pixels, _) = frame.pixels.as_chunks::<4>();
-            let (wanted_pixels, _) = expected.pixels.as_chunks::<4>();
-            let difference: u64 = actual_pixels
-                .iter()
-                .zip(wanted_pixels.iter())
-                .map(|(actual, wanted)| {
-                    (0..3)
-                        .map(|channel| u64::from(actual[channel].abs_diff(wanted[channel])))
-                        .sum::<u64>()
-                })
-                .sum();
-            let mean_difference = difference as f64 / (frame.pixels.len() / 4 * 3) as f64;
+            let mean_difference = mean_rgb_difference(frame, expected);
             assert!(
                 mean_difference < 12.0,
                 "platform decoder differs from software reference: {mean_difference}"
