@@ -122,20 +122,7 @@ impl AudioOutput {
 
     /// Opens one specific output device.
     fn open_on_device(device: cpal::Device, levels: AudioLevels) -> Result<Self, AudioError> {
-        let mut supported = device
-            .default_output_config()
-            .map_err(|error| AudioError::Device(error.to_string()))?;
-        if supported.sample_rate() != 48_000 {
-            if let Ok(configs) = device.supported_output_configs() {
-                if let Some(range) = configs.into_iter().find(|range| {
-                    range.channels() >= 2
-                        && range.min_sample_rate() <= 48_000
-                        && range.max_sample_rate() >= 48_000
-                }) {
-                    supported = range.with_sample_rate(48_000);
-                }
-            }
-        }
+        let supported = choose_output_config(&device)?;
         let sample_format = supported.sample_format();
         let config: StreamConfig = supported.into();
         let config_sample_rate = config.sample_rate;
@@ -269,6 +256,64 @@ impl AudioOutput {
     pub fn channels(&self) -> usize {
         self.channels
     }
+
+    /// Output sample rate negotiated with the device.
+    pub fn sample_rate(&self) -> u32 {
+        self.state.sample_rate
+    }
+}
+
+fn choose_output_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, AudioError> {
+    let default = device
+        .default_output_config()
+        .map_err(|error| AudioError::Device(error.to_string()))?;
+    match device.supported_output_configs() {
+        Ok(ranges) => Ok(choose_supported_config(default, ranges)),
+        Err(_) => Ok(default),
+    }
+}
+
+fn choose_supported_config(
+    default: cpal::SupportedStreamConfig,
+    ranges: impl IntoIterator<Item = cpal::SupportedStreamConfigRange>,
+) -> cpal::SupportedStreamConfig {
+    let mut best: Option<cpal::SupportedStreamConfigRange> = None;
+    for range in ranges {
+        if range.channels() != default.channels() || !supported_sample_format(range.sample_format())
+        {
+            continue;
+        }
+        if best.as_ref().is_some_and(|current| {
+            range.cmp_default_heuristics(current) != std::cmp::Ordering::Greater
+        }) {
+            continue;
+        }
+        best = Some(range);
+    }
+    let Some(range) = best else {
+        return default;
+    };
+    range
+        .try_with_standard_sample_rate()
+        .unwrap_or_else(|| range.with_sample_rate(range.min_sample_rate()))
+}
+
+fn supported_sample_format(format: SampleFormat) -> bool {
+    matches!(
+        format,
+        SampleFormat::I8
+            | SampleFormat::I16
+            | SampleFormat::I24
+            | SampleFormat::I32
+            | SampleFormat::I64
+            | SampleFormat::U8
+            | SampleFormat::U16
+            | SampleFormat::U24
+            | SampleFormat::U32
+            | SampleFormat::U64
+            | SampleFormat::F32
+            | SampleFormat::F64
+    )
 }
 
 fn build_stream(
@@ -280,9 +325,18 @@ fn build_stream(
     channels: usize,
 ) -> Result<Stream, AudioError> {
     match sample_format {
-        SampleFormat::F32 => build_typed::<f32>(device, config, state, levels, channels),
+        SampleFormat::I8 => build_typed::<i8>(device, config, state, levels, channels),
         SampleFormat::I16 => build_typed::<i16>(device, config, state, levels, channels),
+        SampleFormat::I24 => build_typed::<cpal::I24>(device, config, state, levels, channels),
+        SampleFormat::I32 => build_typed::<i32>(device, config, state, levels, channels),
+        SampleFormat::I64 => build_typed::<i64>(device, config, state, levels, channels),
+        SampleFormat::U8 => build_typed::<u8>(device, config, state, levels, channels),
         SampleFormat::U16 => build_typed::<u16>(device, config, state, levels, channels),
+        SampleFormat::U24 => build_typed::<cpal::U24>(device, config, state, levels, channels),
+        SampleFormat::U32 => build_typed::<u32>(device, config, state, levels, channels),
+        SampleFormat::U64 => build_typed::<u64>(device, config, state, levels, channels),
+        SampleFormat::F32 => build_typed::<f32>(device, config, state, levels, channels),
+        SampleFormat::F64 => build_typed::<f64>(device, config, state, levels, channels),
         other => Err(AudioError::Device(format!(
             "unsupported sample format {other}"
         ))),
@@ -302,42 +356,47 @@ where
     device
         .build_output_stream(
             config,
-            move |data: &mut [T], _| {
-                let gain = if levels.muted() { 0.0 } else { levels.volume() };
-                let Ok(mut queue) = state.queue.lock() else {
-                    for sample in data.iter_mut() {
-                        *sample = T::from_sample(0.0);
-                    }
-                    return;
-                };
-                let mut underruns = 0_u64;
-                let counting = state.started.load(Ordering::Relaxed);
-                for frame in data.chunks_mut(channels) {
-                    let left = queue.pop_front().unwrap_or_else(|| {
-                        if counting {
-                            underruns += 1;
-                        }
-                        0.0
-                    }) * gain;
-                    let right = queue.pop_front().unwrap_or(0.0) * gain;
-                    if frame.len() == 1 {
-                        frame[0] = T::from_sample(0.5 * (left + right));
-                    } else {
-                        frame[0] = T::from_sample(left);
-                        frame[1] = T::from_sample(right);
-                        for slot in &mut frame[2..] {
-                            *slot = T::from_sample(0.0);
-                        }
-                    }
-                }
-                if underruns != 0 {
-                    state.underruns.fetch_add(underruns, Ordering::Relaxed);
-                }
-            },
+            move |data: &mut [T], _| fill_output_buffer(&state, &levels, data, channels),
             |error| eprintln!("audio: {error}"),
             None,
         )
         .map_err(|error| AudioError::Device(error.to_string()))
+}
+
+fn fill_output_buffer<T>(state: &OutputState, levels: &AudioLevels, data: &mut [T], channels: usize)
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let gain = if levels.muted() { 0.0 } else { levels.volume() };
+    let Ok(mut queue) = state.queue.lock() else {
+        for sample in data.iter_mut() {
+            *sample = T::from_sample(0.0);
+        }
+        return;
+    };
+    let mut underruns = 0_u64;
+    let counting = state.started.load(Ordering::Relaxed);
+    for frame in data.chunks_mut(channels) {
+        let left = queue.pop_front().unwrap_or_else(|| {
+            if counting {
+                underruns += 1;
+            }
+            0.0
+        }) * gain;
+        let right = queue.pop_front().unwrap_or(0.0) * gain;
+        if frame.len() == 1 {
+            frame[0] = T::from_sample(0.5 * (left + right));
+        } else {
+            frame[0] = T::from_sample(left);
+            frame[1] = T::from_sample(right);
+            for slot in &mut frame[2..] {
+                *slot = T::from_sample(0.0);
+            }
+        }
+    }
+    if underruns != 0 {
+        state.underruns.fetch_add(underruns, Ordering::Relaxed);
+    }
 }
 
 /// Pops one stereo frame, returning silence when the queue is empty.
@@ -350,6 +409,8 @@ pub fn next_frame(queue: &mut VecDeque<f32>) -> (f32, f32) {
 
 #[cfg(test)]
 mod tests {
+    use cpal::Sample;
+
     use super::*;
 
     #[test]
@@ -369,5 +430,194 @@ mod tests {
         let frames = out.len() / 2;
         assert!((880..=884).contains(&frames), "frames={frames}");
         assert!(out.iter().all(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    fn resampler_converts_48k_to_192k_without_losing_frames() {
+        let mut resampler = Resampler::new(192_000);
+        let input = vec![0.25_f32; 960 * 2];
+        let mut out = Vec::new();
+        resampler.push(&input, &mut out);
+        let frames = out.len() / 2;
+        assert!((3836..=3844).contains(&frames), "frames={frames}");
+        assert!(out.iter().all(|sample| sample.is_finite()));
+    }
+
+    fn range(
+        channels: u16,
+        min_rate: u32,
+        max_rate: u32,
+        format: SampleFormat,
+    ) -> cpal::SupportedStreamConfigRange {
+        cpal::SupportedStreamConfigRange::new(
+            channels,
+            min_rate,
+            max_rate,
+            cpal::SupportedBufferSize::Unknown,
+            format,
+        )
+    }
+
+    fn default_config(
+        channels: u16,
+        rate: u32,
+        format: SampleFormat,
+    ) -> cpal::SupportedStreamConfig {
+        range(channels, rate, rate, format).with_sample_rate(rate)
+    }
+
+    #[test]
+    fn selects_f32_48k_from_windows_like_ranges() {
+        let default = default_config(2, 192_000, SampleFormat::F32);
+        let formats = [
+            SampleFormat::U8,
+            SampleFormat::I16,
+            SampleFormat::I24,
+            SampleFormat::I32,
+            SampleFormat::I64,
+            SampleFormat::F32,
+            SampleFormat::F64,
+        ];
+        let mut ranges = Vec::new();
+        for rate in [192_000_u32, 48_000] {
+            for format in formats {
+                ranges.push(range(2, rate, rate, format));
+            }
+        }
+        let chosen = choose_supported_config(default, ranges);
+        assert_eq!(chosen.sample_rate(), 48_000);
+        assert_eq!(chosen.sample_format(), SampleFormat::F32);
+        assert_eq!(chosen.channels(), 2);
+    }
+
+    #[test]
+    fn keeps_the_device_channel_layout() {
+        let default = default_config(4, 48_000, SampleFormat::F32);
+        let chosen = choose_supported_config(
+            default,
+            [
+                range(2, 48_000, 48_000, SampleFormat::F32),
+                range(4, 48_000, 48_000, SampleFormat::I16),
+            ],
+        );
+        assert_eq!(chosen.channels(), 4);
+        assert_eq!(chosen.sample_format(), SampleFormat::I16);
+        assert_eq!(chosen.sample_rate(), 48_000);
+
+        let mono = default_config(1, 48_000, SampleFormat::F32);
+        let chosen = choose_supported_config(mono, [range(1, 48_000, 48_000, SampleFormat::F32)]);
+        assert_eq!(chosen.channels(), 1);
+    }
+
+    #[test]
+    fn falls_back_to_default_without_a_supported_range() {
+        let default = default_config(2, 192_000, SampleFormat::F32);
+        let chosen =
+            choose_supported_config(default, [range(2, 48_000, 48_000, SampleFormat::DsdU8)]);
+        assert_eq!(chosen.sample_rate(), 192_000);
+        assert_eq!(chosen.sample_format(), SampleFormat::F32);
+
+        let chosen = choose_supported_config(default, Vec::new());
+        assert_eq!(chosen.sample_rate(), 192_000);
+        assert_eq!(chosen.channels(), 2);
+    }
+
+    #[test]
+    fn uses_a_standard_rate_inside_the_range() {
+        let default = default_config(2, 192_000, SampleFormat::F32);
+        let chosen = choose_supported_config(
+            default,
+            [
+                range(2, 44_100, 44_100, SampleFormat::F32),
+                range(2, 8_000, 192_000, SampleFormat::F32),
+            ],
+        );
+        assert_eq!(chosen.sample_rate(), 48_000);
+        assert_eq!(chosen.sample_format(), SampleFormat::F32);
+
+        let chosen =
+            choose_supported_config(default, [range(2, 44_100, 44_100, SampleFormat::F32)]);
+        assert_eq!(chosen.sample_rate(), 44_100);
+        assert_eq!(chosen.sample_format(), SampleFormat::F32);
+    }
+
+    fn output_state(samples: &[f32], started: bool) -> OutputState {
+        OutputState {
+            queue: Mutex::new(samples.iter().copied().collect()),
+            sample_rate: 48_000,
+            underruns: AtomicU64::new(0),
+            trimmed: AtomicU64::new(0),
+            started: AtomicBool::new(started),
+        }
+    }
+
+    #[test]
+    fn fill_drains_stereo_and_counts_underruns() {
+        let state = output_state(&[0.25, -0.5, 0.1, 0.2], true);
+        let levels = AudioLevels::default();
+        let mut data = [0.0_f32; 8];
+        fill_output_buffer(&state, &levels, &mut data, 2);
+        assert_eq!(data[0], 0.25);
+        assert_eq!(data[1], -0.5);
+        assert_eq!(data[2], 0.1);
+        assert_eq!(data[3], 0.2);
+        assert_eq!(&data[4..], &[0.0; 4]);
+        assert_eq!(state.underruns.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn fill_silences_frames_before_streaming_starts() {
+        let state = output_state(&[], false);
+        let levels = AudioLevels::default();
+        let mut data = [1.0_f32; 4];
+        fill_output_buffer(&state, &levels, &mut data, 2);
+        assert_eq!(data, [0.0; 4]);
+        assert_eq!(state.underruns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn fill_supports_four_channel_and_mono_outputs() {
+        let state = output_state(&[0.25, -0.25, 0.5, 0.5], true);
+        let levels = AudioLevels::default();
+        let mut quad = [1.0_f32; 8];
+        fill_output_buffer(&state, &levels, &mut quad, 4);
+        assert_eq!(quad, [0.25, -0.25, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0]);
+
+        let state = output_state(&[1.0, -1.0, 0.5, 0.5], true);
+        let mut mono = [1.0_f32; 2];
+        fill_output_buffer(&state, &levels, &mut mono, 1);
+        assert_eq!(mono, [0.0, 0.5]);
+    }
+
+    #[test]
+    fn fill_converts_integer_sample_formats() {
+        let levels = AudioLevels::default();
+        let state = output_state(&[0.5, -0.5], true);
+        let mut signed = [0_i16; 2];
+        fill_output_buffer(&state, &levels, &mut signed, 2);
+        assert_eq!(signed[0], i16::from_sample(0.5));
+        assert_eq!(signed[1], i16::from_sample(-0.5));
+
+        let state = output_state(&[0.0, 1.0], true);
+        let mut unsigned = [0_u8; 2];
+        fill_output_buffer(&state, &levels, &mut unsigned, 2);
+        assert_eq!(unsigned[0], u8::from_sample(0.0));
+        assert_eq!(unsigned[1], u8::from_sample(1.0));
+    }
+
+    #[test]
+    fn fill_applies_gain_and_mute() {
+        let levels = AudioLevels::default();
+        levels.set_volume(0.5);
+        let state = output_state(&[1.0, -1.0], true);
+        let mut data = [0.0_f32; 2];
+        fill_output_buffer(&state, &levels, &mut data, 2);
+        assert_eq!(data, [0.5, -0.5]);
+
+        levels.set_muted(true);
+        let state = output_state(&[1.0, -1.0], true);
+        let mut data = [1.0_f32; 2];
+        fill_output_buffer(&state, &levels, &mut data, 2);
+        assert_eq!(data, [0.0, 0.0]);
     }
 }

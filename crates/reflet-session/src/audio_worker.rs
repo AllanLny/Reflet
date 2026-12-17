@@ -101,6 +101,21 @@ impl AudioWorker {
             .name("reflet-audio".into())
             .spawn(move || {
                 let commands = commands;
+                if std::env::var_os("REFLET_NULL_AUDIO").is_some() {
+                    let _ = ready_tx.send(Ok(()));
+                    let mut output = NullAudioSink;
+                    let mut reopen =
+                        |_name: Option<&str>| Ok::<NullAudioSink, String>(NullAudioSink);
+                    run_worker(
+                        receiver,
+                        commands,
+                        &mut output,
+                        &format,
+                        &worker_stats,
+                        &mut reopen,
+                    );
+                    return;
+                }
                 let levels_for_switch = levels.clone();
                 let mut output = match AudioOutput::new_with_levels(levels) {
                     Ok(output) => {
@@ -114,70 +129,18 @@ impl AudioWorker {
                         return;
                     }
                 };
-                let mut decoder = match OpusDecoder::new(&format) {
-                    Ok(decoder) => decoder,
-                    Err(error) => {
-                        eprintln!("audio: Opus decoder unavailable: {error:?}");
-                        return;
-                    }
+                let mut reopen = |name: Option<&str>| {
+                    AudioOutput::open_named(name, levels_for_switch.clone())
+                        .map_err(|error| format!("{error:?}"))
                 };
-                let mut jitter = JitterBuffer::default();
-                let mut decoded: VecDeque<Vec<f32>> = VecDeque::new();
-                loop {
-                    if let Some(commands) = &commands {
-                        while let Ok(command) = commands.try_recv() {
-                            let AudioCommand::SetDevice(name) = command;
-                            let name = if name.is_empty() { None } else { Some(name) };
-                            match AudioOutput::open_named(
-                                name.as_deref(),
-                                levels_for_switch.clone(),
-                            ) {
-                                Ok(next) => output = next,
-                                Err(error) => {
-                                    eprintln!(
-                                        "audio: cannot switch output to {:?}: {error:?}",
-                                        name
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    match receiver.recv_timeout(OUTPUT_POLL) {
-                        Ok(packet) => {
-                            if packet.haptics {
-                                continue;
-                            }
-                            jitter.push(packet, &mut decoder, &mut decoded, &worker_stats);
-                        }
-                        Err(RecvTimeoutError::Timeout) => {
-                            jitter.tick(&mut decoder, &mut decoded, &worker_stats);
-                        }
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    }
-                    // Feed the device queue at the target level instead of
-                    // dumping a whole network burst into it (which overflows
-                    // the 60 ms cap and clips).
-                    while output.queued_ms() < OUTPUT_TARGET_MS {
-                        let Some(frame) = decoded.pop_front() else {
-                            break;
-                        };
-                        output.push_interleaved_stereo(&frame);
-                    }
-                    let queued_ms = output.queued_ms().max(0.0) as u64;
-                    worker_stats.queued_ms.store(queued_ms, Ordering::Relaxed);
-                    worker_stats
-                        .queued_min
-                        .fetch_min(queued_ms, Ordering::Relaxed);
-                    worker_stats
-                        .queued_max
-                        .fetch_max(queued_ms, Ordering::Relaxed);
-                    worker_stats
-                        .underruns
-                        .store(output.underruns(), Ordering::Relaxed);
-                    worker_stats
-                        .trimmed
-                        .store(output.trimmed_samples(), Ordering::Relaxed);
-                }
+                run_worker(
+                    receiver,
+                    commands,
+                    &mut output,
+                    &format,
+                    &worker_stats,
+                    &mut reopen,
+                );
             })
             .map_err(|error| format!("audio worker failed to start: {error}"))?;
         match ready_rx.recv_timeout(Duration::from_secs(2)) {
@@ -229,6 +192,112 @@ impl Drop for AudioWorker {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+trait PcmSink {
+    fn queued_ms(&self) -> f32;
+    fn push_interleaved_stereo(&self, samples: &[f32]);
+    fn underruns(&self) -> u64 {
+        0
+    }
+    fn trimmed_samples(&self) -> u64 {
+        0
+    }
+}
+
+struct NullAudioSink;
+
+impl PcmSink for NullAudioSink {
+    fn queued_ms(&self) -> f32 {
+        0.0
+    }
+
+    fn push_interleaved_stereo(&self, _samples: &[f32]) {}
+}
+
+impl PcmSink for AudioOutput {
+    fn queued_ms(&self) -> f32 {
+        AudioOutput::queued_ms(self)
+    }
+
+    fn push_interleaved_stereo(&self, samples: &[f32]) {
+        AudioOutput::push_interleaved_stereo(self, samples);
+    }
+
+    fn underruns(&self) -> u64 {
+        AudioOutput::underruns(self)
+    }
+
+    fn trimmed_samples(&self) -> u64 {
+        AudioOutput::trimmed_samples(self)
+    }
+}
+
+fn run_worker<S: PcmSink>(
+    receiver: mpsc::Receiver<AudioPacket>,
+    commands: Option<mpsc::Receiver<AudioCommand>>,
+    output: &mut S,
+    format: &AudioFormat,
+    worker_stats: &AudioStats,
+    reopen: &mut dyn FnMut(Option<&str>) -> Result<S, String>,
+) {
+    let mut decoder = match OpusDecoder::new(format) {
+        Ok(decoder) => decoder,
+        Err(error) => {
+            eprintln!("audio: Opus decoder unavailable: {error:?}");
+            return;
+        }
+    };
+    let mut jitter = JitterBuffer::default();
+    let mut decoded: VecDeque<Vec<f32>> = VecDeque::new();
+    loop {
+        if let Some(commands) = &commands {
+            while let Ok(command) = commands.try_recv() {
+                let AudioCommand::SetDevice(name) = command;
+                let name = if name.is_empty() { None } else { Some(name) };
+                match reopen(name.as_deref()) {
+                    Ok(next) => *output = next,
+                    Err(error) => {
+                        eprintln!("audio: cannot switch output to {:?}: {error:?}", name)
+                    }
+                }
+            }
+        }
+        match receiver.recv_timeout(OUTPUT_POLL) {
+            Ok(packet) => {
+                if packet.haptics {
+                    continue;
+                }
+                jitter.push(packet, &mut decoder, &mut decoded, worker_stats);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                jitter.tick(&mut decoder, &mut decoded, worker_stats);
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        // Feed the device queue at the target level instead of dumping a
+        // whole network burst into it (which overflows the 60 ms cap and clips).
+        while output.queued_ms() < OUTPUT_TARGET_MS {
+            let Some(frame) = decoded.pop_front() else {
+                break;
+            };
+            output.push_interleaved_stereo(&frame);
+        }
+        let queued_ms = output.queued_ms().max(0.0) as u64;
+        worker_stats.queued_ms.store(queued_ms, Ordering::Relaxed);
+        worker_stats
+            .queued_min
+            .fetch_min(queued_ms, Ordering::Relaxed);
+        worker_stats
+            .queued_max
+            .fetch_max(queued_ms, Ordering::Relaxed);
+        worker_stats
+            .underruns
+            .store(output.underruns(), Ordering::Relaxed);
+        worker_stats
+            .trimmed
+            .store(output.trimmed_samples(), Ordering::Relaxed);
     }
 }
 
@@ -436,12 +505,200 @@ fn seq_lt(a: u16, b: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    // Valid Opus CELT comfort-noise/silence packet (20 ms stereo).
+    const OPUS_SILENCE: &[u8] = &[0xF8, 0xFF, 0xFE];
+
+    fn packet_with_units(
+        frame_index: u16,
+        sources: u8,
+        fec: u8,
+        unit_size: usize,
+        units: &[&[u8]],
+    ) -> AudioPacket {
+        let mut payload = Vec::new();
+        for unit in units {
+            payload.extend_from_slice(unit);
+        }
+        let packed =
+            ((unit_size as u16) << 8) | (u16::from(fec & 0x0f) << 4) | u16::from(sources & 0x0f);
+        AudioPacket {
+            frame_index,
+            units_in_frame_fec: packed,
+            units_in_frame_total: u16::from(sources + fec),
+            payload,
+            haptics: false,
+        }
+    }
+
+    fn single_packet(frame_index: u16) -> AudioPacket {
+        packet_with_units(frame_index, 1, 0, OPUS_SILENCE.len(), &[OPUS_SILENCE])
+    }
+
+    fn decoder() -> OpusDecoder {
+        OpusDecoder::new(&AudioFormat::default()).expect("opus decoder")
+    }
 
     #[test]
     fn sequence_wrap_is_ordered() {
         assert!(seq_gt(1, 0));
         assert!(seq_gt(0, u16::MAX));
         assert!(!seq_gt(u16::MAX, 0));
+    }
+
+    #[test]
+    fn jitter_reorders_packets_after_prebuffering() {
+        let mut jitter = JitterBuffer::default();
+        let mut decoder = decoder();
+        let mut decoded = VecDeque::new();
+        let stats = AudioStats::default();
+
+        jitter.push(single_packet(1), &mut decoder, &mut decoded, &stats);
+        jitter.push(single_packet(2), &mut decoder, &mut decoded, &stats);
+        assert!(!jitter.started);
+        assert!(decoded.is_empty());
+        jitter.push(single_packet(0), &mut decoder, &mut decoded, &stats);
+        assert!(jitter.started);
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(jitter.next, 3);
+    }
+
+    #[test]
+    fn jitter_recovers_repetition_fec_frames() {
+        let mut jitter = JitterBuffer::default();
+        let mut decoder = decoder();
+        let mut decoded = VecDeque::new();
+        let stats = AudioStats::default();
+        jitter.push(
+            packet_with_units(5, 1, 1, OPUS_SILENCE.len(), &[OPUS_SILENCE, OPUS_SILENCE]),
+            &mut decoder,
+            &mut decoded,
+            &stats,
+        );
+        assert!(jitter.slots.contains_key(&5));
+        assert!(jitter.slots.contains_key(&4));
+        assert_eq!(stats.fec_recovered.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn jitter_conceals_a_lost_frame_with_plc() {
+        let mut jitter = JitterBuffer::default();
+        let mut decoder = decoder();
+        let mut decoded = VecDeque::new();
+        let stats = AudioStats::default();
+        for index in 0..3 {
+            jitter.push(single_packet(index), &mut decoder, &mut decoded, &stats);
+        }
+        assert_eq!(decoded.len(), 3);
+        jitter.push(single_packet(4), &mut decoder, &mut decoded, &stats);
+        assert_eq!(decoded.len(), 5);
+        assert_eq!(stats.plc_frames.load(Ordering::Relaxed), 1);
+        assert_eq!(jitter.next, 5);
+    }
+
+    #[test]
+    fn jitter_drops_frames_older_than_the_next_expected_frame() {
+        let mut jitter = JitterBuffer::default();
+        let mut decoder = decoder();
+        let mut decoded = VecDeque::new();
+        let stats = AudioStats::default();
+        for index in 0..3 {
+            jitter.push(single_packet(index), &mut decoder, &mut decoded, &stats);
+        }
+        jitter.store_frame(1, OPUS_SILENCE.to_vec(), &stats, false);
+        assert!(!jitter.slots.contains_key(&1));
+        jitter.store_frame(3, OPUS_SILENCE.to_vec(), &stats, false);
+        assert!(jitter.slots.contains_key(&3));
+    }
+
+    struct FakeSink {
+        samples: Arc<Mutex<Vec<f32>>>,
+        queued_ms: f32,
+    }
+
+    impl PcmSink for FakeSink {
+        fn queued_ms(&self) -> f32 {
+            self.queued_ms
+        }
+
+        fn push_interleaved_stereo(&self, samples: &[f32]) {
+            if let Ok(mut slot) = self.samples.lock() {
+                slot.extend_from_slice(samples);
+            }
+        }
+    }
+
+    #[test]
+    fn worker_decodes_packets_switches_output_and_ignores_haptics() {
+        let (packet_tx, packet_rx) = mpsc::channel();
+        let (command_tx, command_rx) = mpsc::channel();
+        let stats = Arc::new(AudioStats::default());
+        let initial_samples = Arc::new(Mutex::new(Vec::new()));
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let names = Arc::new(Mutex::new(Vec::new()));
+        let initial = FakeSink {
+            samples: Arc::clone(&initial_samples),
+            queued_ms: 0.0,
+        };
+        let stats_for_worker = Arc::clone(&stats);
+        let opened_for_worker = Arc::clone(&opened);
+        let names_for_worker = Arc::clone(&names);
+        let handle = std::thread::spawn(move || {
+            let mut output = initial;
+            let mut reopen = move |name: Option<&str>| {
+                if let Ok(mut names) = names_for_worker.lock() {
+                    names.push(name.unwrap_or("default").to_string());
+                }
+                let samples = Arc::new(Mutex::new(Vec::new()));
+                if let Ok(mut opened) = opened_for_worker.lock() {
+                    opened.push(Arc::clone(&samples));
+                }
+                Ok(FakeSink {
+                    samples,
+                    queued_ms: 0.0,
+                })
+            };
+            run_worker(
+                packet_rx,
+                Some(command_rx),
+                &mut output,
+                &AudioFormat::default(),
+                &stats_for_worker,
+                &mut reopen,
+            );
+        });
+        command_tx
+            .send(AudioCommand::SetDevice("External".to_string()))
+            .expect("send command");
+        let mut haptic = single_packet(0);
+        haptic.haptics = true;
+        packet_tx.send(haptic).expect("send haptic");
+        for index in 0..3 {
+            packet_tx.send(single_packet(index)).expect("send packet");
+        }
+        drop(packet_tx);
+        handle.join().expect("worker join");
+
+        assert!(names
+            .lock()
+            .expect("names")
+            .iter()
+            .any(|name| name == "External"));
+        let initial_count = initial_samples.lock().expect("initial").len();
+        let switched_count: usize = opened
+            .lock()
+            .expect("opened")
+            .iter()
+            .map(|samples| samples.lock().expect("samples").len())
+            .sum();
+        assert!(
+            initial_count + switched_count >= 3 * 960 * 2,
+            "expected decoded audio, got {} samples",
+            initial_count + switched_count
+        );
+        assert_eq!(stats.plc_frames.load(Ordering::Relaxed), 0);
     }
 }

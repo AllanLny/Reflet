@@ -36,10 +36,11 @@ use io_kit_sys::hid::usage_tables::{
     kHIDUsage_GD_MultiAxisController,
 };
 use io_kit_sys::ret::{kIOReturnSuccess, IOReturn};
-use reflet_core::feedback::{self, ControllerOutput, ControllerState};
+use reflet_core::feedback::{ControllerOutput, ControllerState};
 use reflet_core::stream_controls::{InputControl, InputDeviceInfo};
 
-use super::macos::{device_product, parse_hid_report};
+use super::hid::{parse_hid_report, ControllerStateTracker};
+use super::macos::device_product;
 
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
@@ -107,7 +108,7 @@ pub enum HidCommand {
 struct Status {
     name: Mutex<String>,
     transport: Mutex<String>,
-    last: Mutex<ControllerState>,
+    tracker: Mutex<ControllerStateTracker>,
     reports: AtomicU64,
     ignored_reports: AtomicU64,
 }
@@ -136,7 +137,7 @@ impl ControllerService {
         let status = Arc::new(Status {
             name: Mutex::new(String::new()),
             transport: Mutex::new(String::new()),
-            last: Mutex::new(ControllerState::default()),
+            tracker: Mutex::new(ControllerStateTracker::new()),
             reports: AtomicU64::new(0),
             ignored_reports: AtomicU64::new(0),
         });
@@ -593,12 +594,11 @@ unsafe extern "C" fn device_removed(
         return;
     }
     if !device_list_is_empty(context) {
-        if let Ok(mut last) = context.status.last.lock() {
-            if *last != ControllerState::default() {
-                *last = ControllerState::default();
+        if let Ok(mut tracker) = context.status.tracker.lock() {
+            if let Some(state) = tracker.neutral_if_needed() {
                 let _ = context.tx.send(InputEvent {
                     at: Instant::now(),
-                    state: ControllerState::default(),
+                    state,
                 });
             }
         }
@@ -607,12 +607,11 @@ unsafe extern "C" fn device_removed(
     if let Ok(mut name) = context.status.name.lock() {
         name.clear();
     }
-    if let Ok(mut last) = context.status.last.lock() {
-        if *last != ControllerState::default() {
-            *last = ControllerState::default();
+    if let Ok(mut tracker) = context.status.tracker.lock() {
+        if let Some(state) = tracker.neutral_if_needed() {
             let _ = context.tx.send(InputEvent {
                 at: Instant::now(),
-                state: ControllerState::default(),
+                state,
             });
             if context.trace {
                 eprintln!("hid: controller removed, sent neutral state");
@@ -655,8 +654,9 @@ unsafe extern "C" fn input_report(
         return;
     };
     context.status.reports.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut last) = context.status.last.lock() {
-        if !feedback::input_changed(&last, &state) && last.touch == state.touch {
+    if let Ok(mut tracker) = context.status.tracker.lock() {
+        let previous = tracker.last();
+        if !tracker.update(state) {
             return;
         }
         if context.trace {
@@ -665,13 +665,15 @@ unsafe extern "C" fn input_report(
                 "hid: report id={report_id:#x} len={report_length} raw={:02x?} state={state:?}",
                 &bytes[..end]
             );
-        } else if last.buttons != state.buttons || last.l2 != state.l2 || last.r2 != state.r2 {
+        } else if previous.buttons != state.buttons
+            || previous.l2 != state.l2
+            || previous.r2 != state.r2
+        {
             eprintln!(
                 "input: buttons={:#x} l2={} r2={}",
                 state.buttons, state.l2, state.r2
             );
         }
-        *last = state;
     }
     let _ = context.tx.send(InputEvent {
         at: Instant::now(),

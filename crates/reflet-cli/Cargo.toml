@@ -15,6 +15,9 @@ reflet-core = { path = "../reflet-core" }
 reflet-session = { path = "../reflet-session" }
 reflet-psn = { path = "../reflet-psn" }
 
+[dev-dependencies]
+serde_json = "1"
+
 [[bin]]
 name = "reflet"
 path = "src/main.rs"

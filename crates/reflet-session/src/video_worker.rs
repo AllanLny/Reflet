@@ -318,6 +318,8 @@ fn publish_frames(
 
 #[cfg(test)]
 mod tests {
+    use reflet_media::video::DecodeError;
+
     use super::*;
 
     fn job(index: u16) -> DecodeJob {
@@ -376,5 +378,232 @@ mod tests {
         assert!(queue.pop().is_none());
         queue.push(job(1));
         assert!(queue.pop().is_none());
+    }
+
+    const FIXTURE: &[u8] = include_bytes!("../assets/loopback.h265");
+
+    fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
+        let mut nals = Vec::new();
+        let mut index = 0;
+        let mut start = None;
+        while index + 3 <= data.len() {
+            let prefix = if index + 4 <= data.len() && data[index..index + 4] == [0, 0, 0, 1] {
+                4
+            } else if data[index..index + 3] == [0, 0, 1] {
+                3
+            } else {
+                0
+            };
+            if prefix != 0 {
+                if let Some(begin) = start {
+                    let mut end = index;
+                    while end > begin && data[end - 1] == 0 {
+                        end -= 1;
+                    }
+                    if end > begin {
+                        nals.push(&data[begin..end]);
+                    }
+                }
+                index += prefix;
+                start = Some(index);
+            } else {
+                index += 1;
+            }
+        }
+        if let Some(begin) = start {
+            let mut end = data.len();
+            while end > begin && data[end - 1] == 0 {
+                end -= 1;
+            }
+            if end > begin {
+                nals.push(&data[begin..end]);
+            }
+        }
+        nals
+    }
+
+    fn split_fixture(data: &[u8]) -> (Vec<u8>, Vec<(bool, Vec<u8>)>) {
+        let mut extradata = Vec::new();
+        let mut units = Vec::new();
+        let mut current = Vec::new();
+        for nal in split_annex_b(data) {
+            let nal_type = (nal[0] >> 1) & 0x3f;
+            if matches!(nal_type, 32..=34) {
+                extradata.extend_from_slice(&[0, 0, 0, 1]);
+                extradata.extend_from_slice(nal);
+            } else if nal_type < 32 {
+                current.extend_from_slice(&[0, 0, 0, 1]);
+                current.extend_from_slice(nal);
+                let key = (16..=21).contains(&nal_type);
+                units.push((key, std::mem::take(&mut current)));
+            } else if !current.is_empty() {
+                current.extend_from_slice(&[0, 0, 0, 1]);
+                current.extend_from_slice(nal);
+            }
+        }
+        (extradata, units)
+    }
+
+    fn collecting_sink() -> (
+        FrameSink,
+        Arc<std::sync::Mutex<Vec<reflet_core::video_frame::VideoFrame>>>,
+    ) {
+        let sink = FrameSink::new();
+        let collected = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_for_waker = sink.clone();
+        let collected_for_waker = Arc::clone(&collected);
+        sink.set_waker(Box::new(move || {
+            if let Some(frame) = sink_for_waker.take_latest() {
+                if let Ok(mut frames) = collected_for_waker.lock() {
+                    frames.push(frame);
+                }
+            }
+        }));
+        (sink, collected)
+    }
+
+    #[test]
+    fn worker_decodes_fixture_frames_into_the_sink() {
+        use reflet_media::hevc::HevcDecoder;
+        use reflet_media::video::VideoConfig;
+
+        let (extradata, units) = split_fixture(FIXTURE);
+        let mut decoder = HevcDecoder::new();
+        decoder
+            .configure(&VideoConfig {
+                width: 64,
+                height: 64,
+                extradata,
+            })
+            .expect("configure decoder");
+        let (sink, collected) = collecting_sink();
+        let mut worker = VideoWorker::start(Box::new(decoder), sink, false);
+        for (index, (key, unit)) in units.iter().enumerate() {
+            worker.push(index as u16, unit.clone(), *key, index as u64 * 16_666);
+        }
+        worker.close_and_join();
+        let frames = collected.lock().expect("collected").clone();
+        assert_eq!(frames.len(), 12, "expected 12 decoded frames");
+        for frame in &frames {
+            assert_eq!((frame.width, frame.height), (64, 64));
+            assert_eq!(frame.pixels.len(), 64 * 64 * 4);
+            assert!(frame.pixels.iter().any(|byte| *byte != 0));
+        }
+    }
+
+    #[test]
+    fn worker_decodes_fixture_with_the_platform_decoder() {
+        use reflet_media::video::{new_decoder, VideoConfig};
+
+        let (extradata, units) = split_fixture(FIXTURE);
+        let mut decoder = new_decoder();
+        decoder
+            .configure(&VideoConfig {
+                width: 64,
+                height: 64,
+                extradata,
+            })
+            .expect("configure decoder");
+        let (sink, collected) = collecting_sink();
+        let mut worker = VideoWorker::start(decoder, sink, false);
+        for (index, (key, unit)) in units.iter().enumerate() {
+            worker.push(index as u16, unit.clone(), *key, index as u64 * 16_666);
+        }
+        worker.close_and_join();
+        let frames = collected.lock().expect("collected").clone();
+        let snapshot = worker.take_delta();
+        assert_eq!(frames.len(), 12, "snapshot: {snapshot:?}");
+    }
+
+    struct ScriptedDecoder {
+        signals: std::sync::mpsc::Sender<u8>,
+    }
+
+    impl VideoDecoder for ScriptedDecoder {
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+
+        fn configure(
+            &mut self,
+            _config: &reflet_media::video::VideoConfig,
+        ) -> Result<(), DecodeError> {
+            Ok(())
+        }
+
+        fn decode(
+            &mut self,
+            unit: &[u8],
+        ) -> Result<Vec<reflet_core::video_frame::VideoFrame>, DecodeError> {
+            self.decode_timed(unit, 0)
+        }
+
+        fn decode_timed(
+            &mut self,
+            unit: &[u8],
+            pts_us: u64,
+        ) -> Result<Vec<reflet_core::video_frame::VideoFrame>, DecodeError> {
+            match unit.first() {
+                Some(b'E') => {
+                    let _ = self.signals.send(1);
+                    Err(DecodeError::Backend("scripted failure".into()))
+                }
+                Some(b'K') => {
+                    let _ = self.signals.send(2);
+                    let frame = reflet_core::video_frame::VideoFrame::new(2, 2, vec![255; 16])
+                        .expect("frame")
+                        .with_pts(pts_us);
+                    Ok(vec![frame])
+                }
+                _ => Ok(Vec::new()),
+            }
+        }
+    }
+
+    #[test]
+    fn worker_requests_idr_and_skips_deltas_after_a_decode_error() {
+        use std::time::Duration;
+
+        let (signal_tx, signal_rx) = std::sync::mpsc::channel();
+        let (sink, collected) = collecting_sink();
+        let mut worker = VideoWorker::start(
+            Box::new(ScriptedDecoder { signals: signal_tx }),
+            sink,
+            false,
+        );
+        worker.push(1, b"E".to_vec(), false, 1_000);
+        assert_eq!(
+            signal_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("error signal"),
+            1
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !worker.take_idr_request() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "decode error must request an IDR"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        worker.push(2, b"E".to_vec(), false, 2_000);
+        worker.push(3, b"K".to_vec(), true, 3_000);
+        assert_eq!(
+            signal_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("key signal"),
+            2
+        );
+        worker.close_and_join();
+        let snapshot = worker.take_delta();
+        assert_eq!(snapshot.decodes, 2);
+        assert_eq!(snapshot.errors, 1);
+        assert_eq!(snapshot.skipped_waiting_idr, 1);
+        assert_eq!(snapshot.decoded, 1);
+        let frames = collected.lock().expect("collected");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].frame_index, 3);
+        assert!(frames[0].is_keyframe);
     }
 }

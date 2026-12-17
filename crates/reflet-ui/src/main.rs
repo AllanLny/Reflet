@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 //! Dioxus desktop binary.
 fn main() {
     if let Err(error) = reflet_session::diagnostics::request_input_monitoring() {

@@ -77,6 +77,20 @@ cargo build --release --workspace
 
 On macOS, `build/Reflet.app/Contents/MacOS/reflet doctor --controllers` reports
 whether IOHID sees a controller and how many reports/transitions it received.
+`reflet doctor --decoder` and `reflet doctor --audio` check the platform video
+decoder and the default audio output on both macOS and Windows.
+
+Local end-to-end checks (pooling unit tests, decoder parity, loopback binaries,
+fake-console session E2E, diagnostics and a native window smoke):
+
+```sh
+bash scripts/e2e_macos.sh
+powershell -ExecutionPolicy Bypass -File scripts/e2e_windows.ps1
+```
+
+`reflet stream --headless --seconds 0.3` runs the loopback stream without a
+window and prints a `reflet-headless:` JSON summary (set `REFLET_NULL_AUDIO=1`
+when no audio device is available).
 
 
 ## Releases

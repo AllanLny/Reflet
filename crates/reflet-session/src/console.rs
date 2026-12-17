@@ -43,9 +43,9 @@ use reflet_core::takion::{
     parse_v7_av_ping_header, AvPingHeader, ChunkType, MessageHeader, PacketType, ARWND,
     COOKIE_SIZE, MESSAGE_HEADER_SIZE, STREAM_COUNT,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use reflet_media::input::ControllerService;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use reflet_media::input::GamepadInput;
 use reflet_media::video::{new_decoder, NullDecoder, VideoConfig, VideoDecoder};
 use reflet_stream_window::FrameSink;
@@ -389,6 +389,68 @@ struct PendingVideoPacket {
     payload: Vec<u8>,
 }
 
+/// Reorders video packets by Takion packet index with a bounded wait.
+struct VideoReorderBuffer {
+    pending: BTreeMap<u16, PendingVideoPacket>,
+    next: Option<u16>,
+    since: Instant,
+    max_pending: usize,
+}
+
+impl VideoReorderBuffer {
+    fn new() -> Self {
+        Self {
+            pending: BTreeMap::new(),
+            next: None,
+            since: Instant::now(),
+            max_pending: 256,
+        }
+    }
+
+    /// Stores one packet; returns true when the buffer overflowed and was
+    /// cleared, which callers report as lost frames and an IDR request.
+    fn insert(&mut self, packet_index: u16, packet: PendingVideoPacket) -> bool {
+        self.pending.insert(packet_index, packet);
+        if self.next.is_none() {
+            self.next = Some(packet_index);
+            self.since = Instant::now();
+        }
+        if self.pending.len() > self.max_pending {
+            self.pending.clear();
+            self.next = None;
+            return true;
+        }
+        false
+    }
+
+    /// Drains packets in order. When `force` is set or the oldest gap waited
+    /// longer than 16 ms, the next available packet is taken to avoid a stall.
+    fn drain(&mut self, force: bool, now: Instant) -> Vec<PendingVideoPacket> {
+        let mut drained = Vec::new();
+        while let Some(next) = self.next {
+            if let Some(packet) = self.pending.remove(&next) {
+                drained.push(packet);
+                self.next = Some(next.wrapping_add(1));
+                self.since = now;
+                continue;
+            }
+            if self.pending.is_empty() {
+                self.next = None;
+                break;
+            }
+            if force || now.saturating_duration_since(self.since) >= Duration::from_millis(16) {
+                if let Some(&first) = self.pending.keys().next() {
+                    self.next = Some(first);
+                    self.since = now;
+                    continue;
+                }
+            }
+            break;
+        }
+        drained
+    }
+}
+
 /// One completed access unit and the FEC facts for diagnostics.
 struct AssembledFrame {
     data: Vec<u8>,
@@ -400,25 +462,25 @@ struct AssembledFrame {
 
 /// Session-side view of the platform input backend.
 enum SessionInput {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     Controller(ControllerService),
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     Gilrs(GamepadInput),
 }
 
 impl SessionInput {
     fn new(input_control: Option<InputControl>) -> Option<Self> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             match ControllerService::start_with(input_control) {
                 Ok(service) => Some(Self::Controller(service)),
                 Err(error) => {
-                    eprintln!("console: IOHID service unavailable: {error}");
+                    eprintln!("console: HID controller service unavailable: {error}");
                     None
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = input_control;
             GamepadInput::new().map(Self::Gilrs)
@@ -427,9 +489,9 @@ impl SessionInput {
 
     fn active_name(&self) -> Option<String> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Controller(service) => service.active_name(),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             Self::Gilrs(pad) => pad.active_name(),
         }
     }
@@ -437,9 +499,9 @@ impl SessionInput {
     /// Number of valid input reports received since the service started.
     fn report_count(&self) -> u64 {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Controller(service) => service.report_count(),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             Self::Gilrs(_) => 0,
         }
     }
@@ -448,31 +510,31 @@ impl SessionInput {
     /// interface of the controller.
     fn ignored_report_count(&self) -> u64 {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Controller(service) => service.ignored_report_count(),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             Self::Gilrs(_) => 0,
         }
     }
 
     fn apply_output(&mut self, event: ControllerOutput) {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Controller(service) => service.apply_output(event),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             Self::Gilrs(pad) => pad.apply_output(event),
         }
     }
 
     fn take_states(&mut self) -> Vec<ControllerState> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Controller(service) => service
                 .take_events()
                 .into_iter()
                 .map(|event| event.state)
                 .collect(),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             Self::Gilrs(pad) => vec![pad.poll()],
         }
     }
@@ -839,6 +901,27 @@ fn seq_num_32_lt(a: u32, b: u32) -> bool {
     (a as i32).wrapping_sub(b as i32) < 0
 }
 
+/// Counters observed by one console session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionStats {
+    /// Total Takion AV datagrams processed.
+    pub packets: u64,
+    /// Video units received.
+    pub video_units: u64,
+    /// Access units assembled from video frames.
+    pub assembled: u64,
+    /// Audio packets received.
+    pub audio_packets: u64,
+    /// Frames reconstructed from FEC.
+    pub fec_recovered: u64,
+    /// Frames reported lost.
+    pub frames_lost: u64,
+    /// Invalid encrypted packets rejected.
+    pub invalid_packets: u64,
+    /// Control messages received on the Takion channel.
+    pub control_rx: u64,
+}
+
 /// Connected console session.
 pub struct ConsoleSession {
     config: ConsoleConfig,
@@ -894,9 +977,7 @@ pub struct ConsoleSession {
     audio_format: Option<AudioFormat>,
     audio_worker: Option<AudioWorker>,
     assembler: FrameAssembler,
-    video_reorder: BTreeMap<u16, PendingVideoPacket>,
-    video_reorder_next: Option<u16>,
-    video_reorder_since: Instant,
+    video_reorder: VideoReorderBuffer,
     /// Last frame index handed to the assembler (frame-level loss tracking).
     video_frame_last: Option<u16>,
     sink: FrameSink,
@@ -1032,9 +1113,7 @@ impl ConsoleSession {
             audio_format: None,
             audio_worker: None,
             assembler: FrameAssembler::default(),
-            video_reorder: BTreeMap::new(),
-            video_reorder_next: None,
-            video_reorder_since: Instant::now(),
+            video_reorder: VideoReorderBuffer::new(),
             video_frame_last: None,
             sink,
             video_worker: None,
@@ -1512,9 +1591,7 @@ impl ConsoleSession {
             audio_format: None,
             audio_worker: None,
             assembler: FrameAssembler::default(),
-            video_reorder: BTreeMap::new(),
-            video_reorder_next: None,
-            video_reorder_since: Instant::now(),
+            video_reorder: VideoReorderBuffer::new(),
             video_frame_last: None,
             sink,
             video_worker: None,
@@ -1589,6 +1666,20 @@ impl ConsoleSession {
     /// Session id returned by the console.
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Snapshot of the session counters, useful for diagnostics and tests.
+    pub fn stats(&self) -> SessionStats {
+        SessionStats {
+            packets: self.packets,
+            video_units: self.video_units,
+            assembled: self.assembled,
+            audio_packets: self.audio_packets,
+            fec_recovered: self.fec_recovered,
+            frames_lost: self.frames_lost,
+            invalid_packets: self.invalid_packets,
+            control_rx: self.control_rx,
+        }
     }
 
     fn handshake(&mut self) -> Result<(), String> {
@@ -2423,7 +2514,7 @@ impl ConsoleSession {
                 );
                 self.first_frame_logged = true;
             }
-            self.video_reorder.insert(
+            let overflow = self.video_reorder.insert(
                 packet.packet_index,
                 PendingVideoPacket {
                     frame_index: packet.frame_index,
@@ -2433,14 +2524,8 @@ impl ConsoleSession {
                     payload: payload.to_vec(),
                 },
             );
-            if self.video_reorder_next.is_none() {
-                self.video_reorder_next = Some(packet.packet_index);
-                self.video_reorder_since = Instant::now();
-            }
-            if self.video_reorder.len() > 256 {
+            if overflow {
                 self.frames_lost += 1;
-                self.video_reorder.clear();
-                self.video_reorder_next = None;
                 let _ = self.send_idr_request();
             } else {
                 self.drain_video_reorder(false);
@@ -2461,28 +2546,9 @@ impl ConsoleSession {
     }
 
     fn drain_video_reorder(&mut self, force: bool) {
-        loop {
-            let Some(next) = self.video_reorder_next else {
-                return;
-            };
-            if let Some(packet) = self.video_reorder.remove(&next) {
-                self.process_video_packet(packet);
-                self.video_reorder_next = Some(next.wrapping_add(1));
-                self.video_reorder_since = Instant::now();
-                continue;
-            }
-            if self.video_reorder.is_empty() {
-                self.video_reorder_next = None;
-                return;
-            }
-            if force || self.video_reorder_since.elapsed() >= Duration::from_millis(16) {
-                if let Some(&first) = self.video_reorder.keys().next() {
-                    self.video_reorder_next = Some(first);
-                    self.video_reorder_since = Instant::now();
-                    continue;
-                }
-            }
-            break;
+        let packets = self.video_reorder.drain(force, Instant::now());
+        for packet in packets {
+            self.process_video_packet(packet);
         }
     }
 
@@ -3435,5 +3501,79 @@ mod tests {
         assert!(is_hevc_keyframe(&idr));
         assert!(!is_hevc_keyframe(&delta));
         assert!(!is_hevc_keyframe(&[]));
+    }
+
+    fn pending(frame_index: u16) -> PendingVideoPacket {
+        PendingVideoPacket {
+            frame_index,
+            unit_index: 0,
+            units_in_frame_total: 1,
+            units_in_frame_fec: 0,
+            payload: Vec::new(),
+        }
+    }
+
+    fn drained_frames(packets: &[PendingVideoPacket]) -> Vec<u16> {
+        packets.iter().map(|packet| packet.frame_index).collect()
+    }
+
+    #[test]
+    fn reorder_buffer_reassembles_missing_packet_indices() {
+        let mut buffer = VideoReorderBuffer::new();
+        let now = Instant::now();
+        assert!(!buffer.insert(0, pending(0)));
+        assert!(!buffer.insert(2, pending(20)));
+        assert_eq!(drained_frames(&buffer.drain(false, now)), vec![0]);
+
+        assert!(!buffer.insert(1, pending(10)));
+        assert_eq!(drained_frames(&buffer.drain(false, now)), vec![10, 20]);
+        assert!(buffer.next.is_none());
+        assert!(buffer.pending.is_empty());
+    }
+
+    #[test]
+    fn reorder_buffer_skips_a_gap_after_timeout_or_force() {
+        let mut buffer = VideoReorderBuffer::new();
+        let now = Instant::now();
+        assert!(!buffer.insert(0, pending(0)));
+        assert!(!buffer.insert(2, pending(2)));
+        assert_eq!(drained_frames(&buffer.drain(false, now)), vec![0]);
+        assert!(buffer
+            .drain(false, now + Duration::from_millis(5))
+            .is_empty());
+        assert_eq!(
+            drained_frames(&buffer.drain(false, now + Duration::from_millis(16))),
+            vec![2]
+        );
+
+        let mut buffer = VideoReorderBuffer::new();
+        assert!(!buffer.insert(0, pending(0)));
+        assert!(!buffer.insert(2, pending(2)));
+        assert_eq!(drained_frames(&buffer.drain(false, now)), vec![0]);
+        assert_eq!(
+            drained_frames(&buffer.drain(true, now + Duration::from_millis(1))),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn reorder_buffer_wraps_packet_indices() {
+        let mut buffer = VideoReorderBuffer::new();
+        let now = Instant::now();
+        assert!(!buffer.insert(u16::MAX, pending(1)));
+        assert!(!buffer.insert(0, pending(2)));
+        assert_eq!(drained_frames(&buffer.drain(false, now)), vec![1, 2]);
+        assert!(buffer.next.is_none());
+    }
+
+    #[test]
+    fn reorder_buffer_overflows_and_resets() {
+        let mut buffer = VideoReorderBuffer::new();
+        for index in 0..=256_u16 {
+            let overflow = buffer.insert(index, pending(index));
+            assert_eq!(overflow, index == 256);
+        }
+        assert!(buffer.pending.is_empty());
+        assert!(buffer.next.is_none());
     }
 }

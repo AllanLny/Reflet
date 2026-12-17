@@ -2607,6 +2607,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
+name = "hidapi"
+version = "2.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "818c0e1d27887aaf76fe737042e27a66b796a7b099e6d2e1a72d106c2dff3fa6"
+dependencies = [
+ "cc",
+ "cfg-if",
+ "libc",
+ "pkg-config",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "hmac"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4968,6 +4981,7 @@ dependencies = [
  "reflet-core",
  "reflet-psn",
  "reflet-session",
+ "serde_json",
 ]
 
 [[package]]
@@ -4991,12 +5005,14 @@ dependencies = [
  "core-foundation-sys",
  "cpal",
  "gilrs",
+ "hidapi",
  "io-kit-sys",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "opus-decoder",
  "reflet-core",
  "rust_h265",
+ "windows 0.62.2",
 ]
 
 [[package]]

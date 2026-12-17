@@ -256,4 +256,59 @@ mod tests {
         assert_eq!(frames[0].height, 64);
         assert_eq!(frames[0].pixels.len(), 64 * 64 * 4);
     }
+
+    #[test]
+    fn videotoolbox_first_frame_matches_software_reference() {
+        let mut extradata = Vec::new();
+        let mut first_frame = None;
+        for nal in split_annex_b(FIXTURE) {
+            let nal_type = (nal[0] >> 1) & 0x3f;
+            if matches!(nal_type, 32..=34) {
+                extradata.extend_from_slice(&[0, 0, 0, 1]);
+                extradata.extend_from_slice(nal);
+            } else if first_frame.is_none() && nal_type < 32 {
+                let mut unit = vec![0, 0, 0, 1];
+                unit.extend_from_slice(nal);
+                first_frame = Some(unit);
+            }
+        }
+        let first_frame = first_frame.expect("fixture has a VCL NAL");
+        let config = VideoConfig {
+            width: 64,
+            height: 64,
+            extradata,
+        };
+        let mut decoder = VideoToolboxDecoder::new();
+        decoder.configure(&config).expect("configure VideoToolbox");
+        let hardware = decoder.decode_timed(&first_frame, 0).expect("decode");
+        assert!(!hardware.is_empty(), "VideoToolbox returned no frame");
+        assert_eq!(hardware[0].format, PixelFormat::Bgra8);
+
+        let mut software = crate::hevc::HevcDecoder::new();
+        software.configure(&config).expect("configure software");
+        let mut reference = software.decode(FIXTURE).expect("software decode");
+        reference.extend(software.flush().expect("software flush"));
+        let hardware = &hardware[0];
+        let reference = &reference[0];
+        assert_eq!(
+            (hardware.width, hardware.height),
+            (reference.width, reference.height)
+        );
+        let (actual, _) = hardware.pixels.as_chunks::<4>();
+        let (wanted, _) = reference.pixels.as_chunks::<4>();
+        let difference: u64 = actual
+            .iter()
+            .zip(wanted.iter())
+            .map(|(actual, wanted)| {
+                u64::from(actual[2].abs_diff(wanted[0]))
+                    + u64::from(actual[1].abs_diff(wanted[1]))
+                    + u64::from(actual[0].abs_diff(wanted[2]))
+            })
+            .sum();
+        let mean_difference = difference as f64 / (hardware.pixels.len() / 4 * 3) as f64;
+        assert!(
+            mean_difference < 12.0,
+            "VideoToolbox differs from software reference: {mean_difference}"
+        );
+    }
 }

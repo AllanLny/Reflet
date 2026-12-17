@@ -13,8 +13,8 @@ use rust_h265::{parse_annex_b, Decoder, Frame, PixelData};
 use crate::video::{DecodeError, VideoConfig, VideoDecoder};
 
 /// BT.709 limited-range conversion tables for one bit depth.
-struct YuvTables {
-    bit_depth: u8,
+pub(crate) struct YuvTables {
+    pub(crate) bit_depth: u8,
     y: Vec<i32>,
     r_v: Vec<i32>,
     g_u: Vec<i32>,
@@ -23,7 +23,7 @@ struct YuvTables {
 }
 
 impl YuvTables {
-    fn new(bit_depth: u8) -> Result<Self, DecodeError> {
+    pub(crate) fn new(bit_depth: u8) -> Result<Self, DecodeError> {
         if !(8..=12).contains(&bit_depth) {
             return Err(DecodeError::Backend(format!(
                 "unsupported HEVC bit depth {bit_depth}"
@@ -57,7 +57,7 @@ impl YuvTables {
     }
 
     #[inline]
-    fn rgb(&self, y: u32, u: u32, v: u32) -> (u8, u8, u8) {
+    pub(crate) fn rgb(&self, y: u32, u: u32, v: u32) -> (u8, u8, u8) {
         let luma = self.y[y as usize];
         let r = clamp8((luma + self.r_v[v as usize] + 128) >> 8);
         let g = clamp8((luma + self.g_u[u as usize] + self.g_v[v as usize] + 128) >> 8);
@@ -119,6 +119,94 @@ fn convert_planes<S: Sample>(
         }
     }
     rgba
+}
+
+/// Converts an 8-bit NV12 frame (Y plane followed by interleaved UV) to RGBA8.
+///
+/// `stride` is the luma row pitch in bytes; a negative stride selects a
+/// bottom-up image, as Media Foundation decoders may report.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn nv12_to_rgba(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    stride: i32,
+    tables: &YuvTables,
+) -> Result<Vec<u8>, DecodeError> {
+    if width == 0 || height == 0 || stride == 0 {
+        return Err(DecodeError::Backend("NV12 frame has empty geometry".into()));
+    }
+    let pitch = stride.unsigned_abs() as usize;
+    let chroma_width = width.div_ceil(2) * 2;
+    if pitch < chroma_width {
+        return Err(DecodeError::Backend(
+            "NV12 stride is smaller than the frame width".into(),
+        ));
+    }
+    let minimum_rows = height + height.div_ceil(2);
+    if data.len() < pitch * minimum_rows {
+        return Err(DecodeError::Backend(
+            "NV12 buffer is shorter than the frame".into(),
+        ));
+    }
+    // Decoders may pad the luma plane height (for example 1088 for 1080p);
+    // the UV plane starts after that padded plane, not after the visible rows.
+    let offered_rows = data.len() / pitch;
+    let mut plane_height = (offered_rows * 2 / 3).max(height);
+    let mut chroma_height = plane_height.div_ceil(2);
+    if pitch * (plane_height + chroma_height) > data.len() {
+        plane_height = height;
+        chroma_height = height.div_ceil(2);
+    }
+    let chroma_offset = pitch * plane_height;
+    let mut rgba = vec![0_u8; width * height * 4];
+    let bottom_up = stride < 0;
+    for row in 0..height {
+        let y_row = if bottom_up { height - 1 - row } else { row };
+        let y_offset = y_row * pitch;
+        let luma = &data[y_offset..y_offset + width];
+        let chroma_row = if bottom_up {
+            chroma_height - 1 - row / 2
+        } else {
+            row / 2
+        };
+        let uv_offset = chroma_offset + chroma_row * pitch;
+        let uv_row = &data[uv_offset..uv_offset + chroma_width];
+        let out_row = &mut rgba[row * width * 4..(row + 1) * width * 4];
+        let pairs = width / 2;
+        for pair in 0..pairs {
+            let x = pair * 2;
+            let chroma = pair * 2;
+            let u = u32::from(uv_row[chroma]);
+            let v = u32::from(uv_row[chroma + 1]);
+            let (r0, g0, b0) = tables.rgb(u32::from(luma[x]), u, v);
+            let (r1, g1, b1) = tables.rgb(u32::from(luma[x + 1]), u, v);
+            let out = pair * 8;
+            out_row[out] = r0;
+            out_row[out + 1] = g0;
+            out_row[out + 2] = b0;
+            out_row[out + 3] = 255;
+            out_row[out + 4] = r1;
+            out_row[out + 5] = g1;
+            out_row[out + 6] = b1;
+            out_row[out + 7] = 255;
+        }
+        if width % 2 == 1 {
+            let x = width - 1;
+            let chroma = (pairs * 2).min(chroma_width.saturating_sub(2));
+            let (r, g, b) = tables.rgb(
+                u32::from(luma[x]),
+                u32::from(uv_row[chroma]),
+                u32::from(uv_row[chroma + 1]),
+            );
+            let out = x * 4;
+            out_row[out] = r;
+            out_row[out + 1] = g;
+            out_row[out + 2] = b;
+            out_row[out + 3] = 255;
+        }
+    }
+    Ok(rgba)
 }
 
 fn convert_frame(frame: &Frame, tables: &YuvTables) -> Result<VideoFrame, DecodeError> {
@@ -291,5 +379,86 @@ mod tests {
                 .chunks(4)
                 .any(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0));
         }
+    }
+
+    #[test]
+    fn nv12_converts_neutral_and_chroma_pairs() {
+        let tables = YuvTables::new(8).expect("tables");
+        let data = [16, 235, 16, 235, 128, 128];
+        let rgba = nv12_to_rgba(&data, 2, 2, 2, &tables).expect("convert");
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&rgba[4..8], &[255, 255, 255, 255]);
+        assert_eq!(&rgba[8..12], &[0, 0, 0, 255]);
+        assert_eq!(&rgba[12..16], &[255, 255, 255, 255]);
+
+        let data = [100, 100, 100, 100, 90, 240];
+        let rgba = nv12_to_rgba(&data, 2, 2, 2, &tables).expect("convert");
+        let expected = tables.rgb(100, 90, 240);
+        assert_eq!(
+            (rgba[0], rgba[1], rgba[2], rgba[3]),
+            (expected.0, expected.1, expected.2, 255)
+        );
+        assert_eq!((rgba[4], rgba[5], rgba[6]), expected);
+        assert_eq!((rgba[8], rgba[9], rgba[10]), expected);
+    }
+
+    #[test]
+    fn nv12_uses_padded_stride_and_plane_height() {
+        let tables = YuvTables::new(8).expect("tables");
+        // Visible 4x2 frame in a pitch-8 surface whose luma plane is padded to
+        // 4 rows, like a hardware decoder surface.
+        let mut data = vec![0_u8; 48];
+        data[0..4].copy_from_slice(&[16, 16, 235, 235]);
+        data[8..12].copy_from_slice(&[235, 235, 16, 16]);
+        data[32..36].copy_from_slice(&[128, 128, 90, 240]);
+        let rgba = nv12_to_rgba(&data, 4, 2, 8, &tables).expect("convert");
+        let check = |offset: usize, y: u32, u: u32, v: u32| {
+            let expected = tables.rgb(y, u, v);
+            assert_eq!(
+                (rgba[offset], rgba[offset + 1], rgba[offset + 2]),
+                expected,
+                "pixel at byte {offset}"
+            );
+        };
+        check(0, 16, 128, 128);
+        check(4, 16, 128, 128);
+        check(8, 235, 90, 240);
+        check(12, 235, 90, 240);
+        check(16, 235, 128, 128);
+        check(20, 235, 128, 128);
+        check(24, 16, 90, 240);
+        check(28, 16, 90, 240);
+    }
+
+    #[test]
+    fn nv12_handles_bottom_up_negative_stride() {
+        let tables = YuvTables::new(8).expect("tables");
+        let data = [16, 16, 235, 235, 128, 128];
+        let rgba = nv12_to_rgba(&data, 2, 2, -2, &tables).expect("convert");
+        assert_eq!(&rgba[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&rgba[8..12], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn nv12_handles_odd_widths() {
+        let tables = YuvTables::new(8).expect("tables");
+        let mut data = vec![0_u8; 12];
+        data[0..3].copy_from_slice(&[16, 235, 128]);
+        data[4..7].copy_from_slice(&[128, 16, 235]);
+        data[8..12].copy_from_slice(&[128, 128, 90, 240]);
+        let rgba = nv12_to_rgba(&data, 3, 2, 4, &tables).expect("convert");
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&rgba[4..8], &[255, 255, 255, 255]);
+        let expected = tables.rgb(128, 90, 240);
+        assert_eq!((rgba[8], rgba[9], rgba[10]), expected);
+    }
+
+    #[test]
+    fn nv12_rejects_invalid_geometry() {
+        let tables = YuvTables::new(8).expect("tables");
+        assert!(nv12_to_rgba(&[], 2, 2, 2, &tables).is_err());
+        assert!(nv12_to_rgba(&[0; 6], 2, 2, 0, &tables).is_err());
+        assert!(nv12_to_rgba(&[0; 6], 2, 2, 1, &tables).is_err());
+        assert!(nv12_to_rgba(&[0; 5], 2, 2, 2, &tables).is_err());
     }
 }
