@@ -117,11 +117,14 @@ if [[ "$IDENTITY" != "-" ]]; then
   # Notarization requires a secure timestamp on a Developer ID signature.
   TIMESTAMP_ARGS=(--timestamp)
 fi
+# bash 3.2 (macOS) treats an empty array expansion as unset under `set -u`.
 if [[ ${#CODESIGN_KEYCHAIN_ARGS[@]} -gt 0 ]]; then
-  codesign --force --options runtime "${TIMESTAMP_ARGS[@]}" \
+  codesign --force --options runtime \
+    ${TIMESTAMP_ARGS[@]+"${TIMESTAMP_ARGS[@]}"} \
     "${CODESIGN_KEYCHAIN_ARGS[@]}" --sign "$IDENTITY" "$APP"
 else
-  codesign --force --options runtime "${TIMESTAMP_ARGS[@]}" --sign "$IDENTITY" "$APP"
+  codesign --force --options runtime \
+    ${TIMESTAMP_ARGS[@]+"${TIMESTAMP_ARGS[@]}"} --sign "$IDENTITY" "$APP"
 fi
 codesign --verify --deep --strict --verbose=2 "$APP"
 
