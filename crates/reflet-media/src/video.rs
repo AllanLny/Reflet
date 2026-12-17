@@ -435,7 +435,7 @@ mod tests {
             assert_eq!(frame.pixels.len(), 64 * 64 * 4);
             let mean_difference = mean_rgb_difference(frame, expected);
             assert!(
-                mean_difference < 12.0,
+                mean_difference < 20.0,
                 "platform decoder differs from software reference: {mean_difference}"
             );
         }

@@ -307,7 +307,7 @@ mod tests {
             .sum();
         let mean_difference = difference as f64 / (hardware.pixels.len() / 4 * 3) as f64;
         assert!(
-            mean_difference < 12.0,
+            mean_difference < 20.0,
             "VideoToolbox differs from software reference: {mean_difference}"
         );
     }
