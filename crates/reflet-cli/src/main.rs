@@ -1,10 +1,47 @@
 //! Headless entry point for diagnostics and CI checks.
 fn main() {
-    if std::env::args().any(|argument| argument == "doctor")
-        && std::env::args().any(|argument| argument == "--controllers")
-    {
-        if let Err(error) = reflet_session::diagnostics::controllers() {
-            eprintln!("doctor: {error}");
+    if std::env::args().any(|argument| argument == "doctor") {
+        let args: Vec<String> = std::env::args().collect();
+        let strict = args.iter().any(|argument| argument == "--strict");
+        let all = args.iter().any(|argument| argument == "--all");
+        let mut selected = false;
+        let mut failed = false;
+        if all || args.iter().any(|argument| argument == "--decoder") {
+            selected = true;
+            if let Err(error) = reflet_session::diagnostics::decoder() {
+                eprintln!("doctor decoder: {error}");
+                failed = true;
+            }
+        }
+        if all || args.iter().any(|argument| argument == "--audio") {
+            selected = true;
+            if let Err(error) = reflet_session::diagnostics::audio() {
+                eprintln!("doctor audio: {error}");
+                failed = true;
+            }
+        }
+        if all || args.iter().any(|argument| argument == "--controllers") {
+            selected = true;
+            match reflet_session::diagnostics::controllers() {
+                Ok(found) => {
+                    if strict && !found {
+                        eprintln!("doctor controllers: no controller detected");
+                        failed = true;
+                    }
+                }
+                Err(error) => {
+                    eprintln!("doctor controllers: {error}");
+                    failed = true;
+                }
+            }
+        }
+        if !selected {
+            eprintln!(
+                "usage: reflet doctor [--decoder] [--audio] [--controllers] [--all] [--strict]"
+            );
+            std::process::exit(2);
+        }
+        if failed {
             std::process::exit(1);
         }
         return;
@@ -203,6 +240,26 @@ fn main() {
         return;
     }
     if std::env::args().any(|argument| argument == "stream") {
+        let args: Vec<String> = std::env::args().collect();
+        let headless = args.iter().any(|argument| argument == "--headless")
+            || std::env::var_os("REFLET_HEADLESS").is_some();
+        if headless {
+            let seconds = args
+                .iter()
+                .position(|argument| argument == "--seconds")
+                .and_then(|index| args.get(index + 1))
+                .and_then(|value| value.parse::<f64>().ok())
+                .unwrap_or(0.3);
+            let duration = std::time::Duration::from_secs_f64(seconds.max(0.05));
+            match reflet_session::run_loopback_headless(duration) {
+                Ok(summary) => println!("reflet-headless: {}", summary.to_json()),
+                Err(error) => {
+                    eprintln!("stream: {error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         if let Err(error) = reflet_session::run_loopback_stream() {
             eprintln!("stream: {error}");
             std::process::exit(1);

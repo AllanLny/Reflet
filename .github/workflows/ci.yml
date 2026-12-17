@@ -32,5 +32,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo test --workspace --all-targets
+      - name: Headless loopback smoke
+        env:
+          REFLET_FORCE_LOOPBACK: "1"
+          REFLET_HEADLESS: "1"
+          REFLET_NULL_AUDIO: "1"
+        run: cargo run -q -p reflet-cli -- stream --headless --seconds 0.3
       - run: cargo build --release --workspace
+
+  window-smoke:
+    name: Native window smoke (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Native window smoke
+        env:
+          REFLET_SMOKE_WINDOW_MS: "1500"
+        run: cargo run -q -p reflet-stream-window --example smoke_window

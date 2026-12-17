@@ -15,6 +15,8 @@ use reflet_core::feedback::{
 };
 use reflet_core::input_mapping::{apply_deadzone, axis_to_int16};
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod hid;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -23,6 +25,10 @@ pub mod service;
 pub use macos::GamepadInput;
 #[cfg(target_os = "macos")]
 pub use service::{access_status, request_access, ControllerService, InputEvent};
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::{ControllerService, InputEvent};
 
 /// Maps a standard pad button to the protocol bit, if tracked.
 pub fn button_bit(button: Button) -> Option<u32> {

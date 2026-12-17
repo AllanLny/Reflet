@@ -35,6 +35,50 @@ const PANEL: Color32 = Color32::from_rgba_premultiplied(9, 9, 10, 150);
 const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
 const TEXT: Color32 = Color32::from_rgb(244, 244, 245);
 
+fn aspect_fit_scale(
+    surface_width: u32,
+    surface_height: u32,
+    video_width: u32,
+    video_height: u32,
+) -> (f32, f32) {
+    if surface_width == 0 || surface_height == 0 || video_width == 0 || video_height == 0 {
+        return (1.0, 1.0);
+    }
+    let surface_aspect = surface_width as f32 / surface_height as f32;
+    let video_aspect = video_width as f32 / video_height as f32;
+    if surface_aspect > video_aspect {
+        (video_aspect / surface_aspect, 1.0)
+    } else {
+        (1.0, surface_aspect / video_aspect)
+    }
+}
+
+fn aligned_row_bytes(row_bytes: u32) -> u32 {
+    row_bytes.div_ceil(FRAME_BYTES_PER_ROW_ALIGNMENT) * FRAME_BYTES_PER_ROW_ALIGNMENT
+}
+
+fn pad_frame_rows(
+    staging: &mut Vec<u8>,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    row_bytes: u32,
+    padded_row: u32,
+) {
+    let row_bytes = row_bytes as usize;
+    let padded_row = padded_row as usize;
+    let height = height as usize;
+    debug_assert_eq!(row_bytes, width as usize * 4);
+    debug_assert_eq!(pixels.len(), row_bytes * height);
+    staging.clear();
+    staging.resize(padded_row * height, 0);
+    for row in 0..height {
+        let src = row * row_bytes;
+        let dst = row * padded_row;
+        staging[dst..dst + row_bytes].copy_from_slice(&pixels[src..src + row_bytes]);
+    }
+}
+
 fn configure_egui(ctx: &egui::Context) {
     // SVG icons (lucide) and the PlayStation logo render through egui_extras.
     egui_extras::install_image_loaders(ctx);
@@ -1012,19 +1056,18 @@ impl StreamApp {
         }
 
         let row_bytes = frame.width * 4;
-        let padded_row =
-            row_bytes.div_ceil(FRAME_BYTES_PER_ROW_ALIGNMENT) * FRAME_BYTES_PER_ROW_ALIGNMENT;
+        let padded_row = aligned_row_bytes(row_bytes);
         let (data, bytes_per_row): (&[u8], u32) = if padded_row == row_bytes {
             (&frame.pixels, row_bytes)
         } else {
-            gpu.staging
-                .resize(padded_row as usize * frame.height as usize, 0);
-            for row in 0..frame.height as usize {
-                let src = row * row_bytes as usize;
-                let dst = row * padded_row as usize;
-                gpu.staging[dst..dst + row_bytes as usize]
-                    .copy_from_slice(&frame.pixels[src..src + row_bytes as usize]);
-            }
+            pad_frame_rows(
+                &mut gpu.staging,
+                &frame.pixels,
+                frame.width,
+                frame.height,
+                row_bytes,
+                padded_row,
+            );
             (&gpu.staging, padded_row)
         };
         let Some(frame_texture) = &gpu.frame else {
@@ -1064,13 +1107,12 @@ impl StreamApp {
                     hud.tick();
                 }
                 if let Some(gpu) = &self.gpu {
-                    let surface_aspect = gpu.config.width as f32 / gpu.config.height as f32;
-                    let video_aspect = frame.width as f32 / frame.height as f32;
-                    let (scale_x, scale_y) = if surface_aspect > video_aspect {
-                        (video_aspect / surface_aspect, 1.0)
-                    } else {
-                        (1.0, surface_aspect / video_aspect)
-                    };
+                    let (scale_x, scale_y) = aspect_fit_scale(
+                        gpu.config.width,
+                        gpu.config.height,
+                        frame.width,
+                        frame.height,
+                    );
                     let mut uniform = [0_u8; 16];
                     uniform[0..4].copy_from_slice(&scale_x.to_ne_bytes());
                     uniform[4..8].copy_from_slice(&scale_y.to_ne_bytes());
@@ -1500,4 +1542,345 @@ fn test_pattern(width: u32, height: u32, tick: u32) -> VideoFrame {
         }
     }
     VideoFrame::new(width, height, rgba).expect("frame size matches")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aspect_fit_scales_the_shorter_axis() {
+        let (x, y) = aspect_fit_scale(1920, 1080, 1920, 1080);
+        assert!((x - 1.0).abs() < 1e-6);
+        assert!((y - 1.0).abs() < 1e-6);
+
+        // 4:3 video in a 16:9 surface gets pillarboxed horizontally.
+        let (x, y) = aspect_fit_scale(1920, 1080, 1024, 768);
+        assert!((x - 0.75).abs() < 1e-5);
+        assert!((y - 1.0).abs() < 1e-6);
+
+        // 16:9 video in a 4:3 surface gets letterboxed vertically.
+        let (x, y) = aspect_fit_scale(1024, 768, 1920, 1080);
+        assert!((x - 1.0).abs() < 1e-6);
+        assert!((y - 0.75).abs() < 1e-5);
+
+        // Portrait video stays inside a landscape surface.
+        let (x, y) = aspect_fit_scale(1600, 900, 1080, 1920);
+        assert!(x < 0.5 && x > 0.3);
+        assert!((y - 1.0).abs() < 1e-6);
+
+        assert_eq!(aspect_fit_scale(0, 1080, 1920, 1080), (1.0, 1.0));
+        assert_eq!(aspect_fit_scale(1920, 1080, 0, 0), (1.0, 1.0));
+    }
+
+    #[test]
+    fn row_padding_matches_wgpu_alignment_rules() {
+        assert_eq!(aligned_row_bytes(4), 256);
+        assert_eq!(aligned_row_bytes(256), 256);
+        assert_eq!(aligned_row_bytes(260), 512);
+        assert_eq!(aligned_row_bytes(7680), 7680);
+
+        let pixels: Vec<u8> = (0..24_u8).collect();
+        let mut staging = vec![9_u8; 7];
+        pad_frame_rows(&mut staging, &pixels, 2, 3, 8, 256);
+        assert_eq!(staging.len(), 256 * 3);
+        assert_eq!(&staging[0..8], &pixels[0..8]);
+        assert_eq!(&staging[256..264], &pixels[8..16]);
+        assert_eq!(&staging[512..520], &pixels[16..24]);
+        assert!(staging[8..256].iter().all(|byte| *byte == 0));
+        assert!(staging[520..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn frame_sink_is_latest_wins_and_wakes_the_window() {
+        let sink = FrameSink::new();
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let woken_clone = Arc::clone(&woken);
+        sink.set_waker(Box::new(move || {
+            woken_clone.fetch_add(1, Ordering::Relaxed);
+        }));
+        assert_eq!(sink.generation(), 0);
+        assert!(sink.take_latest().is_none());
+
+        let first = VideoFrame::new(2, 2, vec![1; 16]).expect("frame");
+        let second = VideoFrame::new(2, 2, vec![2; 16]).expect("frame");
+        sink.publish(first);
+        sink.publish(second.clone());
+        assert_eq!(sink.generation(), 2);
+        assert_eq!(woken.load(Ordering::Relaxed), 2);
+
+        let latest = sink.take_latest().expect("latest frame");
+        assert_eq!(latest, second);
+        assert!(sink.take_latest().is_none());
+    }
+
+    #[test]
+    fn wgpu_video_pipeline_renders_an_offscreen_frame() {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::default(),
+            force_fallback_adapter: false,
+            compatible_surface: None,
+        }))
+        .or_else(|| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::default(),
+                force_fallback_adapter: true,
+                compatible_surface: None,
+            }))
+        });
+        let Some(adapter) = adapter else {
+            if std::env::var_os("REFLET_E2E_GPU").is_some() {
+                panic!("no wgpu adapter available while REFLET_E2E_GPU is set");
+            }
+            eprintln!("skipping wgpu offscreen test: no adapter available");
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+                .expect("wgpu device");
+
+        let _hud_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("reflet-hud-test"),
+            source: wgpu::ShaderSource::Wgsl(HUD_SHADER.into()),
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("reflet-video-test"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let (scale_x, scale_y) = aspect_fit_scale(64, 36, 64, 64);
+        let mut uniform = [0_u8; 16];
+        uniform[0..4].copy_from_slice(&scale_x.to_ne_bytes());
+        uniform[4..8].copy_from_slice(&scale_y.to_ne_bytes());
+        queue.write_buffer(&uniform_buffer, 0, &uniform);
+        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[&uniform_layout, &texture_layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("reflet-video-test-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let source = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("reflet-source-test"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let red = [255_u8, 0, 0, 255].repeat(64 * 64);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &source,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &red,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(64 * 4),
+                rows_per_image: Some(64),
+            },
+            wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+        );
+        let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
+        let texture_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("reflet-target-test"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 36,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("reflet-test-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 1.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &uniform_bind_group, &[]);
+            pass.set_bind_group(1, &texture_bind_group, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        let row_bytes: u32 = 64 * 4;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("reflet-readback-test"),
+            size: u64::from(row_bytes) * 36,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(36),
+                },
+            },
+            wgpu::Extent3d {
+                width: 64,
+                height: 36,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("map callback")
+            .expect("map readback");
+        let data = slice.get_mapped_range();
+        let pixel = |x: usize, y: usize| {
+            let offset = y * row_bytes as usize + x * 4;
+            (data[offset], data[offset + 1], data[offset + 2])
+        };
+        let center = pixel(32, 18);
+        assert!(
+            center.0 > 200 && center.1 < 40 && center.2 < 40,
+            "{center:?}"
+        );
+        let left = pixel(0, 18);
+        assert!(left.0 < 40 && left.2 > 200, "{left:?}");
+        drop(data);
+        readback.unmap();
+    }
 }

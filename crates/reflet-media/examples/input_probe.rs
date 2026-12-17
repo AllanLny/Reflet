@@ -4,12 +4,12 @@
 //! It prints only transitions, so an idle controller should remain at
 //! `buttons=0x0` with centered sticks.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn main() {
     use reflet_media::input::ControllerService;
     use std::time::Duration;
 
-    let service = ControllerService::start().expect("IOHID service");
+    let service = ControllerService::start().expect("controller service");
     println!("active={:?}", service.active_name());
     for _ in 0..300 {
         for event in service.take_events() {
@@ -29,7 +29,7 @@ fn main() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn main() {
     use reflet_media::input::GamepadInput;
     use std::time::Duration;

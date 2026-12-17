@@ -21,4 +21,6 @@ pub mod video_worker;
 
 pub use process::{LaunchSettings, StreamProcess, StreamStatus};
 pub use psn_stream::{pair_console, probe_psn, run_psn_stream, run_psn_stream_for};
-pub use stream::{run_loopback_stream, run_stream};
+pub use stream::{
+    headless_duration_env, run_loopback_headless, run_loopback_stream, run_stream, HeadlessSummary,
+};

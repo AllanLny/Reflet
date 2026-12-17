@@ -1648,6 +1648,18 @@ fn now_epoch() -> u64 {
         .unwrap_or(0)
 }
 
+fn launch_settings(settings: &UiSettings) -> LaunchSettings {
+    LaunchSettings {
+        width: settings.quality.width,
+        height: settings.quality.height,
+        fps: settings.quality.fps,
+        bitrate_kbps: settings.quality.bitrate_kbps,
+        hdr: settings.quality.hdr,
+        volume: settings.volume,
+        muted: settings.muted,
+    }
+}
+
 fn start_stream(
     mut process: Signal<Option<StreamProcess>>,
     mut settings: Signal<UiSettings>,
@@ -1657,15 +1669,7 @@ fn start_stream(
         existing.stop();
     }
     let snapshot = settings.read().clone();
-    let launch = LaunchSettings {
-        width: snapshot.quality.width,
-        height: snapshot.quality.height,
-        fps: snapshot.quality.fps,
-        bitrate_kbps: snapshot.quality.bitrate_kbps,
-        hdr: snapshot.quality.hdr,
-        volume: snapshot.volume,
-        muted: snapshot.muted,
-    };
+    let launch = launch_settings(&snapshot);
     let selected = snapshot.consoles.get(snapshot.selected);
     let psn_duid = selected
         .filter(|console| console.psn && !console.duid.is_empty())
@@ -1727,5 +1731,140 @@ fn toggle_stream(
             note.set("Session ended. The stream window was closed.".to_string());
         }
         None => start_stream(process, settings, note),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    struct TempLog {
+        path: PathBuf,
+    }
+
+    impl TempLog {
+        fn new(name: &str, text: &str) -> Self {
+            let directory =
+                std::env::temp_dir().join(format!("reflet-ui-tests-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&directory).expect("temp dir");
+            let path = directory.join("session.log");
+            std::fs::write(&path, text).expect("write log");
+            Self { path }
+        }
+
+        fn write(&self, text: &str) {
+            std::fs::write(&self.path, text).expect("write log");
+        }
+    }
+
+    impl Drop for TempLog {
+        fn drop(&mut self) {
+            if let Some(parent) = self.path.parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
+    }
+
+    #[test]
+    fn session_progress_tracks_handshake_and_streaming_stages() {
+        let log = TempLog::new("progress", "");
+        let cases = [
+            (
+                "psn: self join candidate duid=x\n",
+                "Connecting to your PS5…",
+            ),
+            ("console: Takion handshake\n", "Connecting…"),
+            (
+                "console: remote play command HTTP 202\n",
+                "Starting Remote Play…",
+            ),
+            (
+                "console: controller connection\n",
+                "Starting the video stream…",
+            ),
+            (
+                "console: connected\n",
+                "Connected. Starting the video stream…",
+            ),
+            (
+                "psn-connect: connected\n",
+                "Connected. Starting the video stream…",
+            ),
+            (
+                "stream: first video packet frame=1 unit=0/55 fec=1\n",
+                "Streaming.",
+            ),
+            (
+                "stream: decoded 64x64 frame=0 key=true mean=128\n",
+                "Streaming.",
+            ),
+        ];
+        for (text, expected) in cases {
+            log.write(text);
+            assert_eq!(
+                session_progress(&log.path).as_deref(),
+                Some(expected),
+                "log: {text}"
+            );
+        }
+        log.write("");
+        assert!(session_progress(&log.path).is_none());
+        assert!(session_progress(std::path::Path::new("missing-reflet-log")).is_none());
+    }
+
+    #[test]
+    fn session_error_reports_friendly_failures() {
+        let log = TempLog::new("errors", "");
+        let cases = [
+            (
+                "psn: join attempt 1/3 failed: the console did not join the session\n",
+                "Power-cycle",
+            ),
+            (
+                "console: session init returned HTTP 403 (denied)\n",
+                "PlayStation Network refused",
+            ),
+            (
+                "console: video decode failed: Backend(\"bad\")\n",
+                "video decode failed",
+            ),
+            (
+                "console: audio output unavailable: Device(\"u8\")\n",
+                "audio output unavailable",
+            ),
+            ("console: request timed out\n", "did not respond"),
+        ];
+        for (text, needle) in cases {
+            log.write(text);
+            let error = session_error(&log.path).expect("error");
+            assert!(error.contains(needle), "error {error:?} lacks {needle:?}");
+        }
+        assert!(session_error(std::path::Path::new("missing-reflet-log")).is_none());
+    }
+
+    #[test]
+    fn launch_settings_copy_quality_and_audio_values() {
+        let mut settings = UiSettings::default();
+        settings.quality.width = 1280;
+        settings.quality.height = 720;
+        settings.quality.fps = 30;
+        settings.quality.bitrate_kbps = 15_000;
+        settings.quality.hdr = true;
+        settings.volume = 42;
+        settings.muted = true;
+        assert_eq!(
+            launch_settings(&settings),
+            LaunchSettings {
+                width: 1280,
+                height: 720,
+                fps: 30,
+                bitrate_kbps: 15_000,
+                hdr: true,
+                volume: 42,
+                muted: true,
+            }
+        );
     }
 }
